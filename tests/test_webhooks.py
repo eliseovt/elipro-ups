@@ -72,8 +72,9 @@ class WebhookHTTPTests(unittest.TestCase):
         with patch("ups_monitor.webhooks.socket.getaddrinfo", return_value=addresses), \
                 patch("ups_monitor.webhooks.socket.socket", return_value=transport), \
                 patch("ups_monitor.webhooks.ssl.create_default_context", return_value=context), \
-                patch("ups_monitor.webhooks.http.client.HTTPConnection", return_value=connection) as factory:
+                patch("ups_monitor.webhooks.http.client.HTTPSConnection", return_value=connection) as factory:
             self.assertEqual(_send_json(URL, payload), 204)
+        self.assertIs(factory.call_args.kwargs["context"], context)
         self.assertGreater(factory.call_args.kwargs["timeout"], 0)
         self.assertLessEqual(factory.call_args.kwargs["timeout"], 5)
         transport.connect.assert_called_once_with(("127.0.0.1", 443))
@@ -166,6 +167,52 @@ class WebhookHTTPTests(unittest.TestCase):
         for call in transport.settimeout.call_args_list:
             self.assertGreater(call.args[0], 0)
             self.assertLess(call.args[0], 0.18)
+
+    def test_https_and_http_emit_rfc9110_host_headers_without_default_port(self):
+        import io
+
+        class CaptureSocket:
+            def __init__(self):
+                self.sent = bytearray()
+
+            def settimeout(self, _value):
+                pass
+
+            def connect(self, _address):
+                pass
+
+            def do_handshake(self):
+                pass
+
+            def sendall(self, data):
+                self.sent.extend(data)
+
+            def makefile(self, _mode):
+                return io.BytesIO(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+
+            def shutdown(self, _how):
+                pass
+
+            def close(self):
+                pass
+
+        cases = (
+            ("https://n8n.example.test/webhook/hook", 443, b"Host: n8n.example.test\r\n"),
+            ("https://n8n.example.test:8443/webhook/hook", 8443, b"Host: n8n.example.test:8443\r\n"),
+            ("https://n8n.example.test:80/webhook/hook", 80, b"Host: n8n.example.test:80\r\n"),
+            ("http://n8n.example.test/webhook/hook", 80, b"Host: n8n.example.test\r\n"),
+        )
+        for target_url, port, expected_host in cases:
+            with self.subTest(url=target_url):
+                wire = CaptureSocket()
+                context = Mock()
+                context.wrap_socket.return_value = wire
+                addresses = [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("127.0.0.1", port))]
+                with patch("ups_monitor.webhooks.socket.getaddrinfo", return_value=addresses), \
+                        patch("ups_monitor.webhooks.socket.socket", return_value=wire), \
+                        patch("ups_monitor.webhooks.ssl.create_default_context", return_value=context):
+                    self.assertEqual(_send_json(target_url, {"event": "webhook_test"}), 204)
+                self.assertIn(expected_host, bytes(wire.sent))
 
 
 class WebhookManagerTests(unittest.TestCase):

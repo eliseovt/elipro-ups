@@ -201,6 +201,7 @@ def _send_json(url, payload, *, timeout=HTTP_TIMEOUT_SECONDS):
         host, port = parts.hostname, parts.port or (443 if parts.scheme == "https" else 80)
         addresses = _resolve_addresses(host, port, budget.deadline)
         transport = _connect(addresses, budget)
+        context = None
         if parts.scheme == "https":
             context = ssl.create_default_context()
             # Register the SSLSocket before the handshake, so the deadline can
@@ -210,7 +211,10 @@ def _send_json(url, payload, *, timeout=HTTP_TIMEOUT_SECONDS):
             transport.settimeout(_remaining(budget.deadline))
             transport.do_handshake()
         transport.settimeout(_remaining(budget.deadline))
-        connection = http.client.HTTPConnection(host, port, timeout=_remaining(budget.deadline))
+        if parts.scheme == "https":
+            connection = http.client.HTTPSConnection(host, port, timeout=_remaining(budget.deadline), context=context)
+        else:
+            connection = http.client.HTTPConnection(host, port, timeout=_remaining(budget.deadline))
         connection.sock = transport
         path = urllib.parse.quote(parts.path or "/", safe="/%:@!$&'()*+,;=-._~")
         if parts.query:
