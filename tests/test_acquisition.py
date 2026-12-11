@@ -177,6 +177,52 @@ class AcquisitionTests(unittest.TestCase):
         finally:
             self.monitor.thread = self.monitor.processor_thread = None
 
+    def test_active_read_after_long_backoff_does_not_trigger_false_progress_stall(self):
+        self.monitor.thread = Mock(is_alive=Mock(return_value=True))
+        self.monitor.processor_thread = Mock(is_alive=Mock(return_value=True))
+        try:
+            self.monitor.health.finish_read(False)
+            self.monitor._next_poll_at = 130
+            self.monitor._last_processed_at = 130
+            self.clock.return_value = 130
+            observed = {}
+
+            def slow_read():
+                self.clock.return_value = 131
+                self.monitor._last_processed_at = 131
+                observed["in_progress"] = self.monitor.health.read_in_progress()
+                observed["next_poll_at"] = self.monitor._next_poll_at
+                observed["during_read"] = self.monitor._health_problem()
+                self.clock.return_value = 146
+                self.monitor._last_processed_at = 146
+                observed["when_read_stalls"] = self.monitor._health_problem()
+                return sample()
+
+            self.adapter.read = slow_read
+            self.monitor._read_hardware()
+            self.assertTrue(observed["in_progress"])
+            self.assertIsNone(observed["next_poll_at"])
+            self.assertIsNone(observed["during_read"])
+            self.assertIsNotNone(observed["when_read_stalls"])
+            self.assertIn("sin terminar una lectura", observed["when_read_stalls"][0])
+
+            # Without an active read, backoff, or control pause, >15s still reports progress_stalled.
+            self.monitor.sample = None
+            self.clock.return_value = 162
+            self.monitor._last_processed_at = 162
+            stalled = self.monitor._health_problem()
+            self.assertIsNotNone(stalled)
+            self.assertIn("sin procesar lecturas", stalled[0])
+
+            # Explicit USB control/test pause suppresses false progress_stalled.
+            self.monitor._cancel_test_io.set()
+            try:
+                self.assertIsNone(self.monitor._health_problem())
+            finally:
+                self.monitor._cancel_test_io.clear()
+        finally:
+            self.monitor.thread = self.monitor.processor_thread = None
+
     def test_dead_consumer_is_degraded_and_actions_are_blocked(self):
         self.monitor.tick()
         self.monitor.processor_thread = Mock(is_alive=Mock(return_value=False))

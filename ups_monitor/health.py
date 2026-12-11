@@ -121,6 +121,10 @@ class MonitorHealth:
         with self.lock:
             self.read_started_monotonic = None
 
+    def read_in_progress(self):
+        with self.lock:
+            return self.read_started_monotonic is not None
+
     def read_stalled(self, seconds):
         with self.lock:
             return self.read_started_monotonic is not None and self.clock() - self.read_started_monotonic > seconds
