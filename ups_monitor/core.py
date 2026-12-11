@@ -1196,6 +1196,7 @@ class PolicyEngine:
         self._effective_countdown_seconds = None
         self._emergency_source = self._emergency_percent = None
         self._suppressed = self._fired = False
+        self._fired_state = self._fired_reason = None
         self._state, self._reason = "disabled", None
 
     def _transition(self, state, reason=None):
@@ -1220,6 +1221,7 @@ class PolicyEngine:
             self._effective_countdown_seconds = None
             self._emergency_source = self._emergency_percent = None
             self._fired = False
+            self._fired_state = self._fired_reason = None
             if not value["enabled"]:
                 self._suppressed = False
             self._transition("unknown" if value["enabled"] else "disabled",
@@ -1274,11 +1276,14 @@ class PolicyEngine:
             self._effective_countdown_seconds = None
             self._emergency_source = self._emergency_percent = None
             self._suppressed = self._fired = False
+            self._fired_state = self._fired_reason = None
             self._transition("online", "Suministro eléctrico disponible")
             return self.status()
         if self._battery_since is None:
             self._battery_since = now
         if self._fired:
+            if self._fired_state is not None:
+                self._state, self._reason = self._fired_state, self._fired_reason
             return self.status()
         if self._suppressed:
             self._transition("cancelled", "Cancelado hasta el próximo corte de energía")
@@ -1319,6 +1324,8 @@ class PolicyEngine:
                     self._action_callback(self.policy["action"])
                 except Exception as exc:
                     self._transition("action_failed", str(exc))
+            if self._fired:
+                self._fired_state, self._fired_reason = self._state, self._reason
         return self.status()
 
     def status(self):

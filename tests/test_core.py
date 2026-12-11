@@ -267,6 +267,40 @@ class PolicyTests(unittest.TestCase):
         self.advance(30, low_battery=True)
         self.assertEqual(self.actions, ["shutdown"])
 
+    def test_fired_action_state_restores_after_telemetry_gap_on_battery_without_refiring(self):
+        for should_fail, expected_state, expected_reason in (
+            (False, "action_started", "Ejecutando shutdown"),
+            (True, "action_failed", "Windows rejected"),
+        ):
+            with self.subTest(should_fail=should_fail):
+                actions, events = [], []
+                def callback(action):
+                    actions.append(action)
+                    if should_fail:
+                        raise RuntimeError("Windows rejected")
+                engine = PolicyEngine({"enabled": True, "countdown_seconds": 10}, callback,
+                                      clock=self.clock.monotonic, utc_clock=self.clock.utc,
+                                      event_callback=lambda *event: events.append(event))
+                engine.evaluate(self.sample(low_battery=True))
+                self.assertEqual(actions, ["shutdown"])
+                self.assertEqual(engine.status()["state"], expected_state)
+                before_events = len(events)
+                # Suspend/resume or transient USB loss transitions to unknown while missing.
+                self.assertEqual(engine.evaluate(None)["state"], "unknown")
+                # Returning fresh battery telemetry restores the terminal state without re-firing or duplicating events.
+                self.clock.step(1)
+                restored = engine.evaluate(self.sample())
+                self.assertEqual(restored["state"], expected_state)
+                self.assertEqual(restored["reason"], expected_reason)
+                self.assertEqual(actions, ["shutdown"])
+                self.assertEqual([e[0] for e in events[before_events:]], ["policy_unknown"])
+                # Mains restoration clears fired state so a future outage acts normally.
+                self.clock.step(1)
+                self.assertEqual(engine.evaluate(self.sample(on_battery=False))["state"], "online")
+                self.clock.step(1)
+                self.assertEqual(engine.evaluate(self.sample(low_battery=True))["state"], expected_state)
+                self.assertEqual(actions, ["shutdown", "shutdown"])
+
 
 class StoreTests(unittest.TestCase):
     def test_saved_timer_migration_preserves_total_and_independent_ups_delay(self):
