@@ -9,6 +9,9 @@ from ups_monitor.windows_udp import UdpPortReason, UdpPortResult
 
 
 CHROME = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+EDGE = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
+FIREFOX = r"C:\Program Files\Mozilla Firefox\firefox.exe"
+BRAVE = r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe"
 OWNERS = (11300,)
 OCCUPIED = UdpPortResult("occupied", UdpPortReason.ENDPOINT_BOUND, pids=OWNERS)
 ABSENT = UdpPortResult("absent", UdpPortReason.NO_ENDPOINT)
@@ -88,7 +91,10 @@ class BrowserOwnerTests(unittest.TestCase):
             return process.browser_only_owners(pids, recheck)
 
     def test_exact_installed_browser_paths_allow_with_live_handles_and_complete_snapshot(self):
-        for image in (CHROME, CHROME.upper(), r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"):
+        for image in (CHROME, CHROME.upper(), r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+                      EDGE, r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+                      FIREFOX, r"C:\Program Files (x86)\Mozilla Firefox\firefox.exe",
+                      BRAVE, r"C:\Program Files (x86)\BraveSoftware\Brave-Browser\Application\brave.exe"):
             for current in (OCCUPIED, ABSENT):
                 with self.subTest(image=image, state=current.state):
                     kernel = FakeKernel(images={11300: image})
@@ -98,6 +104,8 @@ class BrowserOwnerTests(unittest.TestCase):
 
     def test_unknown_or_lookalike_owner_is_never_exempted(self):
         for image in (r"C:\Temp\chrome.exe", r"C:\Program Files\Other\chrome.exe",
+                      r"C:\Users\alice\AppData\Local\Microsoft\Edge\Application\msedge.exe",
+                      r"C:\Temp\firefox.exe", r"C:\Program Files\Other\brave.exe",
                       CHROME + ".exe", r"C:\Forza\upsMonitor.exe", r"C:\Forza\openJDK\bin\javaw.exe"):
             with self.subTest(image=image):
                 kernel = FakeKernel(images={11300: image})
@@ -137,7 +145,7 @@ class BrowserOwnerTests(unittest.TestCase):
     def test_every_owner_must_be_a_browser_and_live(self):
         pids = (11300, 11301)
         current = UdpPortResult("occupied", UdpPortReason.ENDPOINT_BOUND, pids=pids)
-        for other, allowed in ((CHROME, True), (r"C:\Temp\unknown.exe", False)):
+        for other, allowed in ((CHROME, True), (EDGE, True), (FIREFOX, True), (BRAVE, True), (r"C:\Temp\unknown.exe", False)):
             with self.subTest(other=other):
                 kernel = FakeKernel(images={11300: CHROME, 11301: other})
                 self.assertEqual(self.confirm(kernel, current, pids), allowed)

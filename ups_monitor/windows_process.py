@@ -1,9 +1,10 @@
-"""Read-only process identity checks for an unrelated Chrome UDP binding.
+"""Read-only process identity checks for unrelated browser UDP bindings.
 
 An occupied port normally remains uncertain. This narrow exception requires
-live handles to every owner, exact installed Chrome image paths, a complete
-process snapshot without a possible OEM collector, and a fresh UDP snapshot.
-It does not claim atomic exclusion of another reader starting afterwards.
+live handles to every owner, exact system-installed browser image paths, a
+complete process snapshot without a possible OEM collector, and a fresh UDP
+snapshot. It does not claim atomic exclusion of another reader starting
+afterwards.
 """
 from __future__ import annotations
 
@@ -19,6 +20,12 @@ HANDLE = ctypes.c_void_p
 STILL_ACTIVE, ERROR_NO_MORE_FILES = 259, 18
 MAX_PROCESSES = 8192
 OEM_PROCESS_NAMES = {"upsmonitor.exe", "forza.exe", "upstray.exe", "java.exe", "javaw.exe"}
+BROWSER_IMAGE_SUBPATHS = (
+    ("Google", "Chrome", "Application", "chrome.exe"),
+    ("Microsoft", "Edge", "Application", "msedge.exe"),
+    ("Mozilla Firefox", "firefox.exe"),
+    ("BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
+)
 
 
 class PROCESSENTRY32W(ctypes.Structure):
@@ -48,14 +55,18 @@ def _apis():
     return kernel
 
 
-def _chrome_paths():
+def _browser_paths():
     paths = set()
     for variable in ("ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"):
         base = os.environ.get(variable, "")
         drive, tail = ntpath.splitdrive(base)
         if len(drive) == 2 and drive[1] == ":" and tail.startswith("\\"):
-            paths.add(ntpath.normcase(ntpath.normpath(ntpath.join(base, "Google", "Chrome", "Application", "chrome.exe"))))
+            for parts in BROWSER_IMAGE_SUBPATHS:
+                paths.add(ntpath.normcase(ntpath.normpath(ntpath.join(base, *parts))))
     return paths
+
+
+_chrome_paths = _browser_paths
 
 
 def _is_alive(kernel, handle):
@@ -97,7 +108,7 @@ def _no_oem_processes(kernel):
 
 
 def browser_only_owners(pids, recheck):
-    """Confirm only installed Chrome owns the port; uncertainty returns False.
+    """Confirm only verified system-installed browsers own the port; uncertainty returns False.
 
     ``recheck`` rereads both UDP families while original process handles stay
     open. At the cap the PID list could be truncated, so it is never exempted.
@@ -110,7 +121,7 @@ def browser_only_owners(pids, recheck):
     handles, kernel, allowed = [], None, False
     try:
         kernel = _apis()
-        expected = _chrome_paths()
+        expected = _browser_paths()
         if not expected:
             return False
         for pid in pids:
