@@ -215,7 +215,7 @@ class SessionBroker:
         elif kind == "policy_countdown":
             result.update(title="Protección: aviso anterior", severity="info",
                           message="Se registró una cuenta regresiva anterior. Actualmente no hay una cuenta confirmada activa. Abre Elipro para revisar el resultado.")
-        elif kind in ("battery_low", "overload", "ups_fault"):
+        elif kind in ("battery_low", "battery_low_percentage", "overload", "ups_fault"):
             result.update(title=item["title"] + " · registro anterior", severity="warning",
                           message="Se registró este aviso mientras no se confirmó su entrega. La condición ya no está confirmada activa. Revisa el historial y el estado actual en Elipro.")
         elif kind in ("connection_lost", "connection_restored", "monitor_error"):

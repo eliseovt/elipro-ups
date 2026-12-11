@@ -122,6 +122,32 @@ class BrokerTests(unittest.TestCase):
         self.assertTrue(done.wait(0.5))
         thread.join(0.5)
 
+    def test_unconfirmed_retained_battery_low_percentage_downgrades_to_historical_warning(self):
+        # Register receiver while locked so event is retained without immediate delivery.
+        locked = self.broker.poll({"client_id": CLIENT, "after": None, "protocol": 2, "acks": [],
+                                   "epoch": None, "session_state": "locked",
+                                   "delivery": {"ready": True, "last_error": None}})
+        self.broker.sync_persistent({"notice:1": {"title": "Batería baja (estimada)",
+                                                  "message": "Carga estimada de 15 %.", "confirmed": False}})
+        self.broker.sync_conditions({"battery_low_percentage": {
+            "title": "Batería baja (estimada)", "message": "Activa 15 %", "confirmed": True}},
+            power_state="battery", connection_state="connected")
+        self.broker.publish_event(
+            "battery_low_percentage", "Batería baja (estimada)",
+            "Carga estimada de 15 % (umbral 20 %). Se prioriza la protección de Windows en un máximo de 10 segundos.",
+            severity="critical", persistent=True, key="notice:1")
+        # Conditions expire before the user unlocks the desktop.
+        self.clock.return_value = 20
+        unlocked = self.broker.poll({"client_id": CLIENT, "after": locked["cursor"], "protocol": 2, "acks": [],
+                                     "epoch": locked["epoch"], "session_state": "active",
+                                     "delivery": {"ready": True, "last_error": None}})
+        self.assertEqual(len(unlocked["messages"]), 1)
+        delivered = unlocked["messages"][0]
+        self.assertEqual(delivered["title"], "Batería baja (estimada) · registro anterior")
+        self.assertEqual(delivered["severity"], "warning")
+        self.assertIn("ya no está confirmada activa", delivered["message"])
+        self.assertNotIn("10 segundos", delivered["message"])
+
     def test_ready_agent_preserves_sound_popup_errors_and_delivery_timestamps(self):
         details = {"ready": True, "last_error": "Falló la ventana", "last_sound_error": "Sin sonido",
                    "popup_error": "Ventana de respaldo rechazada", "last_delivered_at": "2026-10-17T22:00:00Z",
