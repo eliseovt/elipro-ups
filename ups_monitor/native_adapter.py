@@ -1,6 +1,7 @@
 """Original Windows HID status collector. It sends only the observed QS query."""
 from __future__ import annotations
 
+import math
 import socket
 import time
 from collections import deque
@@ -11,7 +12,7 @@ import threading
 
 from .adapters import TelemetryError
 from .battery_estimation import Nt2402ProBatteryEstimator
-from .hid_windows import StatusTransport, enumerate_ups_bounded as enumerate_ups
+from .hid_windows import StatusTransport, cooldown_remaining, enumerate_ups_bounded as enumerate_ups
 from .qs_protocol import parse_qs
 from .windows_udp import UdpPortReason, udp_port_occupancy
 from .windows_process import browser_only_owners
@@ -234,11 +235,17 @@ class NativeHidAdapter:
             self._retry_at = 0
             return sample
         except (OSError, ValueError, TelemetryError) as exc:
+            failed_path = getattr(self.transport, "path", None)
             self._battery_estimator.reset()
             self.transport = None
             self._device_identity = None
             self._failures += 1
-            self._retry_at = self._clock() + min(30, 2 ** min(self._failures, 5))
+            delay = min(30, 2 ** min(self._failures, 5))
+            if isinstance(failed_path, str):
+                remaining = cooldown_remaining(failed_path)
+                if type(remaining) in (int, float) and math.isfinite(remaining):
+                    delay = min(30, max(delay, remaining))
+            self._retry_at = self._clock() + delay
             raise TelemetryError("No se recibió una respuesta USB válida: " + str(exc)) from exc
 
 

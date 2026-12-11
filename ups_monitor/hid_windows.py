@@ -415,6 +415,16 @@ def enumerate_ups_bounded():
         raise OSError("El proceso devolvió metadatos HID no válidos") from exc
 
 
+def cooldown_remaining(path):
+    """Return remaining per-path USB safety cooldown seconds without mutating it."""
+    if not isinstance(path, str) or not path:
+        return 0.0
+    key = path.casefold()
+    with _cooldown_lock:
+        until = _cooldown_until.get(key, 0.0)
+    return max(0.0, until - time.monotonic())
+
+
 class StatusTransport:
     """QS polling with a separate, explicitly invoked battery diagnostic.
 

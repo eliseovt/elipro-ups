@@ -52,6 +52,46 @@ class NativeAdapterTests(unittest.TestCase):
         self.assertEqual(adapter.retry_after_seconds, 0)
         self.assertEqual(adapter._failures, 0)
 
+    def test_first_retry_aligns_with_hid_cooldown_and_avoids_spurious_reenumeration(self):
+        from ups_monitor import hid_windows
+        clock = Mock(return_value=100.0)
+        adapter = NativeHidAdapter(clock=clock)
+        transport = Mock(path=PATH)
+        transport.query_status.side_effect = OSError("transient read error")
+        with patch("ups_monitor.native_adapter.probe_forza_monitor", return_value=ABSENT), \
+             patch("ups_monitor.native_adapter.enumerate_ups", return_value=[metadata()]) as enumerate_hid, \
+             patch("ups_monitor.native_adapter.StatusTransport", return_value=transport), \
+             patch("ups_monitor.native_adapter.cooldown_remaining", return_value=5.0) as remaining:
+            with self.assertRaises(TelemetryError):
+                adapter.read()
+            remaining.assert_called_once_with(PATH)
+            self.assertEqual(adapter.retry_after_seconds, 5.0)
+            self.assertEqual(enumerate_hid.call_count, 1)
+            # At +2s (before the 5s USB cooldown ends), read stays gated without re-enumerating.
+            clock.return_value = 102.0
+            with self.assertRaises(TelemetryError):
+                adapter.read()
+            self.assertEqual(enumerate_hid.call_count, 1)
+            self.assertEqual(adapter._failures, 1)
+            # At +5s, cooldown has elapsed and a single recovery read succeeds.
+            clock.return_value = 105.0
+            transport.query_status.side_effect = None
+            transport.query_status.return_value = FRAME
+            self.assertFalse(adapter.read()["on_battery"])
+            self.assertEqual(enumerate_hid.call_count, 2)
+            self.assertEqual(adapter._failures, 0)
+
+        # Direct cooldown_remaining check uses case-folded path and stays non-negative.
+        with hid_windows._cooldown_lock:
+            hid_windows._cooldown_until[PATH.casefold()] = time.monotonic() + 4.5
+        try:
+            self.assertGreater(hid_windows.cooldown_remaining(PATH.upper()), 0.0)
+            self.assertLessEqual(hid_windows.cooldown_remaining(PATH.upper()), 5.0)
+            self.assertEqual(hid_windows.cooldown_remaining(None), 0.0)
+        finally:
+            with hid_windows._cooldown_lock:
+                hid_windows._cooldown_until.pop(PATH.casefold(), None)
+
     def test_forza_active_blocks_every_native_query_including_cached_transport(self):
         adapter = NativeHidAdapter()
         existing = Mock()
