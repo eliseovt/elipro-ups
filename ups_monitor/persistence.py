@@ -204,7 +204,7 @@ class ResilientStore:
     def _set_settings(self, values, *, single=False):
         # Validate serializability before touching storage or cached settings.
         json.dumps(values, allow_nan=False)
-        if not self._io_lock.acquire(blocking=False):
+        if not self._io_lock.acquire(timeout=0.25):
             raise HistoryUnavailable("El historial está ocupado; no se guardó la configuración. Inténtalo de nuevo.")
         try:
             with self._condition:

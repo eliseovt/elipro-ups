@@ -181,6 +181,34 @@ class PersistenceTests(unittest.TestCase):
         finally:
             release.set()
 
+    def test_settings_write_waits_briefly_for_inflight_io_and_still_bounds_stalls(self):
+        store, backend = self.memory()
+        entered = threading.Event()
+
+        def brief_hold():
+            with store._io_lock:
+                entered.set()
+                time.sleep(0.05)
+
+        holder = threading.Thread(target=brief_hold, daemon=True)
+        holder.start()
+        self.assertTrue(entered.wait(1))
+        updated = {**DEFAULT_POLICY, "countdown_seconds": 45}
+        store.set_setting("policy", updated)
+        holder.join(1)
+        self.assertEqual(store.get_setting("policy")["countdown_seconds"], 45)
+        self.assertEqual(backend.get_setting("policy")["countdown_seconds"], 45)
+
+        # A sustained lock still fails fast within the bounded timeout without mutating cache.
+        started = time.monotonic()
+        with store._io_lock:
+            with self.assertRaises(HistoryUnavailable):
+                store.set_setting("policy", {**DEFAULT_POLICY, "countdown_seconds": 60})
+        elapsed = time.monotonic() - started
+        self.assertGreaterEqual(elapsed, 0.2)
+        self.assertLess(elapsed, 0.75)
+        self.assertEqual(store.get_setting("policy")["countdown_seconds"], 45)
+
     def test_disk_full_keeps_recent_event_and_retries_in_original_order(self):
         store, backend = self.memory()
         original = backend.add_event
