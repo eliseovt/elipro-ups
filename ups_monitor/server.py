@@ -2008,6 +2008,9 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/service/stop":
                 if self.monitor.physical_test_pending():
                     raise ValueError("No cierres el monitor mientras la prueba del UPS esté pendiente.")
+                broker = getattr(self.server, "session_broker", None)
+                if broker is not None and callable(getattr(broker, "mark_exit_requested", None)):
+                    broker.mark_exit_requested()
                 mark_exit = getattr(self.server, "mark_exit_requested", None)
                 if callable(mark_exit):
                     mark_exit()
@@ -2115,9 +2118,13 @@ def _run_owned_monitor(args, ownership, *, stop_event=None, ready_callback=None)
             if ownership.user_exit_requested is not True:
                 ownership.user_exit_requested = True
                 LOGGER.info("Salida de Elipro solicitada por el usuario.")
+            if server.session_broker is not None:
+                server.session_broker.mark_exit_requested()
             monitor.stop_event.set()
         def request_exit():
             mark_exit_requested()
+            if server.session_broker is not None:
+                server.session_broker.wait_for_exit_ack(timeout=1.5)
             if stop_event is not None:
                 stop_event.set()
             request_parent_stop(args.data_dir, args.port)

@@ -1,6 +1,8 @@
 """Session-zero delivery without a real desktop, service, USB or OS action."""
 import io
 import json
+import threading
+import time
 from email.message import Message
 from pathlib import Path
 from types import SimpleNamespace
@@ -89,8 +91,36 @@ class BrokerTests(unittest.TestCase):
         self.poll()
         self.broker.notify("X", "Y")
         self.broker.stop()
-        self.assertFalse(self.poll()["running"])
+        stopped = self.poll()
+        self.assertFalse(stopped["running"])
+        self.assertFalse(stopped["exit_requested"])
         self.assertFalse(self.broker.status()["ready"])
+
+    def test_exit_requested_notifies_active_agents_and_unblocks_wait_immediately(self):
+        # No active clients -> wait_for_exit_ack returns immediately.
+        self.broker.mark_exit_requested()
+        started = time.monotonic()
+        self.broker.wait_for_exit_ack(timeout=1.5)
+        self.assertLess(time.monotonic() - started, 0.2)
+
+        self.broker.start()
+        self.poll(CLIENT)
+        self.broker.mark_exit_requested()
+        # Repeated mark_exit_requested does not re-add acknowledged clients.
+        done = threading.Event()
+
+        def waiter():
+            self.broker.wait_for_exit_ack(timeout=1.5)
+            done.set()
+
+        thread = threading.Thread(target=waiter, daemon=True)
+        thread.start()
+        response = self.poll(CLIENT)
+        self.assertFalse(response["running"])
+        self.assertTrue(response["exit_requested"])
+        self.broker.mark_exit_requested()
+        self.assertTrue(done.wait(0.5))
+        thread.join(0.5)
 
     def test_ready_agent_preserves_sound_popup_errors_and_delivery_timestamps(self):
         details = {"ready": True, "last_error": "Falló la ventana", "last_sound_error": "Sin sonido",
@@ -382,6 +412,94 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(delivery["last_popup_shown_at"], "2026-10-17T22:00:01Z")
         self.assertNotIn("env", delivery)
 
+    def test_agent_exits_cleanly_on_panel_requested_stop_without_service_loss_warning(self):
+        client, notifier = Mock(), Mock()
+        client.token = "a" * 40
+        notifier.status.return_value = {"ready": True}
+        client.poll.side_effect = [
+            {"cursor": 1, "persistent": {}, "messages": [], "running": True},
+            {"cursor": 1, "persistent": {}, "messages": [], "running": False, "exit_requested": True},
+        ]
+        agent = Agent(client, notifier, session_state=lambda: "active")
+        with patch.object(agent.stop_event, "wait", side_effect=lambda _t: None):
+            agent.run()
+        self.assertTrue(agent.stop_event.is_set())
+        self.assertIsNone(client.token)
+        notifier.notify.assert_not_called()
+        notifier.stop.assert_called_once()
+
+    def test_agent_clears_stale_csrf_token_on_service_loss_and_keeps_warning(self):
+        client, notifier = Mock(), Mock()
+        client.token = "a" * 40
+        notifier.status.return_value = {"ready": True}
+        notifier.notify.return_value = True
+        client.poll.side_effect = [
+            {"cursor": 1, "persistent": {}, "messages": [], "running": True},
+            OSError("service crashed"),
+        ]
+        agent = Agent(client, notifier, session_state=lambda: "active")
+        calls = 0
+
+        def stop_after_two(_timeout):
+            nonlocal calls
+            calls += 1
+            if calls >= 2:
+                agent.stop_event.set()
+
+        with patch.object(agent.stop_event, "wait", side_effect=stop_after_two):
+            agent.run()
+        self.assertIsNone(client.token)
+        self.assertTrue(agent.loss_reported)
+        self.assertIn("No se puede contactar con el servicio", notifier.notify.call_args.args[1])
+
+    def test_client_refreshes_stale_csrf_token_once_on_403_for_tray_actions(self):
+        for method_name, args, path, ok_response in (
+            ("acknowledge", ([1],), "/api/notifications/ack", {"acknowledged": [1]}),
+            ("cancel", (), "/api/protection/cancel", {"protection": {"state": "cancelled"}}),
+            ("cancel_countdown", ("b" * 32,), "/api/protection/countdown/cancel", {"cancelled_countdown_id": "b" * 32}),
+            ("stop_monitor", (), "/api/service/stop", {"stopped": True}),
+        ):
+            with self.subTest(method=method_name):
+                client = LocalClient()
+                client.token = "old" * 16
+                stale = HTTPError(client.url, 403, "Forbidden", {}, io.BytesIO(b'{"error":"Token"}'))
+                seen_tokens = []
+
+                def fake_request(req_path, payload=None):
+                    if req_path == "/api/status":
+                        return {"csrf_token": "new" * 16, "meta": {"runtime_mode": "service"}}
+                    seen_tokens.append((req_path, client.token))
+                    if len(seen_tokens) == 1:
+                        raise stale
+                    return ok_response
+
+                with patch.object(client, "_request", side_effect=fake_request):
+                    result = getattr(client, method_name)(*args)
+                self.assertEqual(result, ok_response)
+                self.assertEqual(seen_tokens, [(path, "old" * 16), (path, "new" * 16)])
+                self.assertEqual(client.token, "new" * 16)
+                self.assertTrue(stale.fp.closed)
+
+    def test_client_does_not_loop_when_403_persists_after_single_token_refresh(self):
+        client = LocalClient()
+        client.token = "old" * 16
+        first = HTTPError(client.url, 403, "Forbidden", {}, io.BytesIO(b'{"error":"Token"}'))
+        second = HTTPError(client.url, 403, "Forbidden", {}, io.BytesIO(b'{"error":"Origen no autorizado"}'))
+        calls = []
+
+        def fake_request(req_path, payload=None):
+            calls.append(req_path)
+            if req_path == "/api/status":
+                return {"csrf_token": "new" * 16, "meta": {"runtime_mode": "service"}}
+            raise first if calls.count(req_path) == 1 else second
+
+        with patch.object(client, "_request", side_effect=fake_request), \
+                patch("ups_monitor.windows_service.manage") as manage:
+            with self.assertRaisesRegex(ValueError, "Origen no autorizado"):
+                client.stop_monitor()
+        self.assertEqual(calls, ["/api/service/stop", "/api/status", "/api/service/stop"])
+        manage.assert_not_called()
+
 
 class BrokerRouteTests(unittest.TestCase):
     def setUp(self):
@@ -436,6 +554,22 @@ class BrokerRouteTests(unittest.TestCase):
         handler.path = "/favicon.ico/../../data/monitor.sqlite3"
         handler.do_GET()
         self.assertEqual(handler._json.call_args.args[1], 404)
+
+    def test_service_stop_route_marks_broker_exit_requested(self):
+        self.broker.poll({"client_id": CLIENT, "after": None, "delivery": {"ready": True}})
+        handler = self.handler()
+        handler.path = "/api/service/stop"
+        body = b"{}"
+        handler.headers.replace_header("Content-Length", str(len(body)))
+        handler.rfile = io.BytesIO(body)
+        handler.server.shutdown = Mock()
+        handler.server.request_exit = Mock()
+        with patch("ups_monitor.server.threading.Thread"):
+            handler.do_POST()
+        self.assertEqual(handler._json.call_args.args[0], {"stopped": True})
+        poll = self.broker.poll({"client_id": CLIENT, "after": None, "delivery": {"ready": True}})
+        self.assertFalse(poll["running"])
+        self.assertTrue(poll["exit_requested"])
 
 
 if __name__ == "__main__":

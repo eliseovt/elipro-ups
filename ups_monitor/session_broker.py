@@ -46,6 +46,9 @@ class SessionBroker:
             raise ValueError("Retención de avisos inválida.")
         self._clock = clock
         self._lock = threading.Lock()
+        self._exit_condition = threading.Condition(self._lock)
+        self._exit_requested = False
+        self._exit_pending_clients = set()
         self._queue = deque(maxlen=32)
         self._retained = deque(maxlen=capacity)
         self._retention_seconds = retention_seconds
@@ -73,16 +76,40 @@ class SessionBroker:
     def start(self):
         with self._lock:
             self._started = True
+            self._exit_requested = False
+            self._exit_pending_clients.clear()
+
+    def mark_exit_requested(self):
+        with self._lock:
+            if self._exit_requested:
+                return
+            self._prune(self._clock())
+            self._exit_requested = True
+            self._exit_pending_clients = set(self._clients)
+            self._exit_condition.notify_all()
+
+    def wait_for_exit_ack(self, timeout=1.5):
+        if type(timeout) not in (int, float) or timeout <= 0:
+            return
+        deadline = time.monotonic() + timeout
+        with self._lock:
+            while self._exit_requested and self._exit_pending_clients:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._exit_condition.wait(remaining)
 
     def stop(self):
         with self._lock:
             self._started = False
+            self._exit_pending_clients.clear()
             self._queue.clear()
             self._clients.clear()
             self._persistent.clear()
             self._retained.clear()
             self._receivers.clear()
             self._conditions.clear()
+            self._exit_condition.notify_all()
 
     def _prune(self, now):
         self._clients = {key: value for key, value in self._clients.items()
@@ -245,8 +272,13 @@ class SessionBroker:
         with self._lock:
             now = self._clock()
             self._prune(now)
-            if not self._started:
+            if self._exit_requested or not self._started:
+                if self._exit_requested:
+                    self._exit_pending_clients.discard(client_id)
+                    if not self._exit_pending_clients:
+                        self._exit_condition.notify_all()
                 return {"cursor": self._serial, "messages": [], "persistent": {}, "running": False,
+                        "exit_requested": self._exit_requested,
                         "notification_theme": self._notification_theme}
             if client_id not in self._clients and len(self._clients) >= 32:
                 raise ValueError("Hay demasiados agentes de sesión.")

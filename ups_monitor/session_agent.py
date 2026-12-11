@@ -134,22 +134,30 @@ class LocalClient:
                              "delivery": delivery_diagnostics(delivery), "protocol": 2,
                              "acks": list(acks), "epoch": epoch, "session_state": session_state})
 
-    def cancel(self):
-        if not self.token:
+    def _post_authenticated(self, path, payload):
+        reused_token = bool(self.token)
+        if not reused_token:
             self.connect()
-        return self._request("/api/protection/cancel", {})
+        try:
+            return self._request(path, payload)
+        except HTTPError as exc:
+            if exc.code != 403 or not reused_token:
+                raise
+            exc.close()
+            self.token = None
+            self.connect()
+            return self._request(path, payload)
+
+    def cancel(self):
+        return self._post_authenticated("/api/protection/cancel", {})
 
     def cancel_countdown(self, countdown_id):
         if not isinstance(countdown_id, str) or not re.fullmatch(r"[a-f0-9]{32}", countdown_id):
             raise ValueError("La cuenta regresiva no tiene un identificador válido.")
-        if not self.token:
-            self.connect()
-        return self._request("/api/protection/countdown/cancel", {"countdown_id": countdown_id})
+        return self._post_authenticated("/api/protection/countdown/cancel", {"countdown_id": countdown_id})
 
     def acknowledge(self, ids):
-        if not self.token:
-            self.connect()
-        return self._request("/api/notifications/ack", {"ids": ids})
+        return self._post_authenticated("/api/notifications/ack", {"ids": ids})
 
     def stop_monitor(self):
         try:
@@ -174,25 +182,39 @@ class LocalClient:
         except (OSError, RuntimeError, ValueError):
             return False
 
+    @staticmethod
+    def _raise_stop_refusal(exc):
+        # Preserve the monitor's specific refusal (for example, a pending
+        # physical UPS test) instead of displaying only "HTTP Error 400".
+        try:
+            content = exc.read(1_000_001)
+            response = json.loads(content) if len(content) <= 1_000_000 else None
+            reason = response.get("error") if isinstance(response, dict) else None
+        except (OSError, ValueError):
+            reason = None
+        finally:
+            exc.close()
+        if isinstance(reason, str) and reason.strip():
+            raise ValueError(reason.strip()[:300]) from exc
+        raise ValueError("El servicio rechazó el cierre. Abre el panel y revisa su estado.") from exc
+
     def _stop_monitor(self):
-        if not self.token:
+        reused_token = bool(self.token)
+        if not reused_token:
             self.connect()
         try:
             response = self._request("/api/service/stop", {})
         except HTTPError as exc:
-            # Preserve the monitor's specific refusal (for example, a pending
-            # physical UPS test) instead of displaying only "HTTP Error 400".
-            try:
-                content = exc.read(1_000_001)
-                response = json.loads(content) if len(content) <= 1_000_000 else None
-                reason = response.get("error") if isinstance(response, dict) else None
-            except (OSError, ValueError):
-                reason = None
-            finally:
+            if exc.code == 403 and reused_token:
                 exc.close()
-            if isinstance(reason, str) and reason.strip():
-                raise ValueError(reason.strip()[:300]) from exc
-            raise ValueError("El servicio rechazó el cierre. Abre el panel y revisa su estado.") from exc
+                self.token = None
+                self.connect()
+                try:
+                    response = self._request("/api/service/stop", {})
+                except HTTPError as retry_exc:
+                    self._raise_stop_refusal(retry_exc)
+            else:
+                self._raise_stop_refusal(exc)
         if (not isinstance(response, dict)
                 or not (response.get("stopped") is True or response.get("stopping") is True)):
             reason = response.get("error") if isinstance(response, dict) else None
@@ -404,6 +426,9 @@ class Agent:
         self._first_failure = None
         if not response.get("running", False):
             self.connected = False
+            self.client.token = None
+            if response.get("exit_requested") is True:
+                self.stop_event.set()
 
     @staticmethod
     def _priority(item):
@@ -418,6 +443,7 @@ class Agent:
                     self.step()
                 except (OSError, ValueError, KeyError, TypeError):
                     self.connected = False
+                    self.client.token = None
                     self.cursor = None
                     # Clear stale persistent warnings after service loss. The
                     # panel reports availability; a tray must not invent power state.
