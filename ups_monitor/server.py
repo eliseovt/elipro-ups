@@ -149,6 +149,9 @@ def write_records_csv(store, options, target):
 
 
 class Monitor:
+    _UPS_CONTROL_LOCK_TIMEOUT = 3.5
+    _UPS_CANCEL_LOCK_TIMEOUT = 2.0
+
     def __init__(self, store, adapter, *, dry_run=False, action_callback=None, alerts=None, health_clock=None,
                  telemetry_capacity=256, poll_interval=2, allow_ups_poweroff=False, ups_power=None, ups_journal_path=None,
                  ups_cancel_test=None, ups_cancel_test_journal=None, ups_battery_test=None, ups_battery_test_journal=None,
@@ -896,14 +899,24 @@ class Monitor:
     def _cancel_own_ups_after_windows_failure(self):
         # A cancel can also turn an output back on. Never issue it based only on
         # an old journal or a successful write: obtain fresh shutdown-state evidence.
-        if not self._read_lock.acquire(timeout=0.25):
-            raise UpsPowerBlocked("No se pudo verificar el UPS para cancelar su corte pendiente.")
+        # Keep polling paused and hold _read_lock across both QS read and USB
+        # cancel submission so background polling cannot collide on the HID path.
+        already_paused = self._cancel_test_io.is_set()
+        if not already_paused:
+            self._cancel_test_io.set()
         try:
-            sample = self.adapter.read()
+            if not self._read_lock.acquire(timeout=self._UPS_CANCEL_LOCK_TIMEOUT):
+                raise UpsPowerBlocked("No se pudo verificar el UPS para cancelar su corte pendiente.")
+            try:
+                sample = self.adapter.read()
+                self._observe_ups(sample)
+                return self.ups_power.cancel(device=getattr(self.adapter, "device_identity", None), sample=sample)
+            finally:
+                self._read_lock.release()
         finally:
-            self._read_lock.release()
-        self._observe_ups(sample)
-        return self.ups_power.cancel(device=getattr(self.adapter, "device_identity", None), sample=sample)
+            if not already_paused:
+                self._cancel_test_io.clear()
+                self._poll_wake.set()
 
     def _act(self, action):
         if self.physical_test_pending():
@@ -956,75 +969,101 @@ class Monitor:
                         windows_failure = exc
                         self._windows_request = "failed"
 
-            if self.engine.policy["ups_poweroff"]:
-                capability = self.ups_power_status(action, refresh_windows=True)
-                if capability["available"]:
-                    if self._power_gate.is_set() or not self._read_generation_current(power_generation):
-                        raise RuntimeError("Windows cambió de estado antes de programar el UPS; acción bloqueada.")
-                    try:
-                        previous_operation = self.ups_power.status().get("operation_id")
-                        try:
-                            reserve = capability.get("reserve_remaining_seconds")
-                            arm_options = {"reserve_seconds": reserve, "on_submission": request_windows_after_submission,
-                                           "delay_seconds": self.engine.policy["ups_poweroff_delay_seconds"]}
-                            if capability.get("reserve_mode") == "observed_sequence":
-                                arm_options["sequence_evidence"] = capability.get("sequence_admission", {}).get("evidence")
-                            submitted = self.ups_power.arm(action, device=self.adapter.device_identity, sample=self.sample, **arm_options)
-                        finally:
-                            attempted_ups = self.ups_power.status().get("operation_id") not in (None, previous_operation)
-                        if submitted.get("submission_complete") is True:
-                            self._record_event("ups_poweroff_submitted", "Orden de corte retardado enviada al UPS; el corte físico sigue sin confirmar.", {
-                                "operation_id": submitted.get("operation_id"), "delay_seconds": submitted.get("delay_seconds"),
-                                "submitted_at": submitted.get("submitted_at"), "submission_complete": True,
-                                "physical_cut_confirmed": False}, timestamp=submitted.get("submitted_at"))
-                        elif submitted.get("state") in ("submitted", "armed"):
-                            self._event("ups_poweroff_submitted", "Corte retardado del UPS solicitado; Windows aún debe cerrar.")
-                        if submitted.get("state") not in ("submitted", "armed"):
-                            self._ups_error = submitted.get("reason", "El resultado del corte del UPS es incierto.")
-                            self._event("ups_poweroff_unconfirmed", "Envío al UPS sin confirmar. " + self._ups_error + " Se solicita el cierre de Windows.")
-                    except Exception as exc:
-                        self._ups_error = str(exc)[:300]
-                        if not attempted_ups:
-                            self._record_ups_block(capability, reason=self._ups_error, reason_code="preflight_rejected")
-                        else:
-                            self._event("ups_poweroff_unconfirmed", "El corte del UPS no se confirmó. " + self._ups_error + " Se conserva el cierre de Windows.")
-                else:
-                    self._record_ups_block(capability)
-            if not windows_attempted:
-                request_windows_after_submission()
-            if attempted_ups and self._windows_request == "requested":
-                try:
-                    self.ups_power.mark_windows_requested()
-                except Exception as exc:
-                    self._ups_error = "No se pudo registrar la solicitud de Windows: " + str(exc)[:200]
+            ups_io_paused = False
             try:
-                if windows_failure is not None:
-                    raise windows_failure
-            except Exception:
-                uncertain = (isinstance(windows_failure, WindowsActionUnconfirmed) or self._power_gate.is_set()
-                             or not self._read_generation_current(power_generation))
-                self._windows_request = "unconfirmed" if uncertain else "failed"
-                if attempted_ups and (self._power_gate.is_set() or not self._read_generation_current(power_generation)):
-                    # Windows may already be entering sleep independently. Do
-                    # not send controls across that boundary or replay on wake.
-                    self._ups_error = "Windows cambió de estado con una operación propia del UPS pendiente; requiere revisión."
-                    self._event("ups_poweroff_unconfirmed", self._ups_error)
-                elif attempted_ups:
+                if self.engine.policy["ups_poweroff"]:
+                    capability = self.ups_power_status(action, refresh_windows=True)
+                    if capability["available"]:
+                        if self._power_gate.is_set() or not self._read_generation_current(power_generation):
+                            raise RuntimeError("Windows cambió de estado antes de programar el UPS; acción bloqueada.")
+                        if not self._cancel_test_io.is_set():
+                            self._cancel_test_io.set()
+                            ups_io_paused = True
+                        if not self._read_lock.acquire(timeout=self._UPS_CONTROL_LOCK_TIMEOUT):
+                            if ups_io_paused:
+                                self._cancel_test_io.clear()
+                                self._poll_wake.set()
+                                ups_io_paused = False
+                            self._ups_error = "El lector USB está ocupado; no se envió el corte del UPS. Se conserva la protección de Windows."
+                            self._record_ups_block(capability, reason=self._ups_error, reason_code="reader_busy")
+                        else:
+                            try:
+                                if self._power_gate.is_set() or not self._read_generation_current(power_generation):
+                                    raise RuntimeError("Windows cambió de estado antes de programar el UPS; acción bloqueada.")
+                                try:
+                                    previous_operation = self.ups_power.status().get("operation_id")
+                                    try:
+                                        reserve = capability.get("reserve_remaining_seconds")
+                                        arm_options = {"reserve_seconds": reserve, "on_submission": request_windows_after_submission,
+                                                       "delay_seconds": self.engine.policy["ups_poweroff_delay_seconds"]}
+                                        if capability.get("reserve_mode") == "observed_sequence":
+                                            arm_options["sequence_evidence"] = capability.get("sequence_admission", {}).get("evidence")
+                                        submitted = self.ups_power.arm(action, device=self.adapter.device_identity, sample=self.sample, **arm_options)
+                                    finally:
+                                        attempted_ups = self.ups_power.status().get("operation_id") not in (None, previous_operation)
+                                    if submitted.get("submission_complete") is True:
+                                        self._record_event("ups_poweroff_submitted", "Orden de corte retardado enviada al UPS; el corte físico sigue sin confirmar.", {
+                                            "operation_id": submitted.get("operation_id"), "delay_seconds": submitted.get("delay_seconds"),
+                                            "submitted_at": submitted.get("submitted_at"), "submission_complete": True,
+                                            "physical_cut_confirmed": False}, timestamp=submitted.get("submitted_at"))
+                                    elif submitted.get("state") in ("submitted", "armed"):
+                                        self._event("ups_poweroff_submitted", "Corte retardado del UPS solicitado; Windows aún debe cerrar.")
+                                    if submitted.get("state") not in ("submitted", "armed"):
+                                        self._ups_error = submitted.get("reason", "El resultado del corte del UPS es incierto.")
+                                        self._event("ups_poweroff_unconfirmed", "Envío al UPS sin confirmar. " + self._ups_error + " Se solicita el cierre de Windows.")
+                                except Exception as exc:
+                                    self._ups_error = str(exc)[:300]
+                                    if not attempted_ups:
+                                        self._record_ups_block(capability, reason=self._ups_error, reason_code="preflight_rejected")
+                                    else:
+                                        self._event("ups_poweroff_unconfirmed", "El corte del UPS no se confirmó. " + self._ups_error + " Se conserva el cierre de Windows.")
+                            finally:
+                                self._read_lock.release()
+                    else:
+                        self._record_ups_block(capability)
+                if not windows_attempted:
+                    if ups_io_paused and not attempted_ups:
+                        self._cancel_test_io.clear()
+                        self._poll_wake.set()
+                        ups_io_paused = False
+                    request_windows_after_submission()
+                if attempted_ups and self._windows_request == "requested":
                     try:
-                        cancellation = self._cancel_own_ups_after_windows_failure()
-                        self._event("ups_poweroff_cancel_requested", "Cancelación del corte del UPS solicitada; pendiente de corroborar.",
-                                    {"state": cancellation.get("state")})
+                        self.ups_power.mark_windows_requested()
                     except Exception as exc:
-                        self._ups_error = str(exc)[:300]
-                        self._event("ups_poweroff_unconfirmed", ("No se confirmó la solicitud a Windows" if uncertain else "Windows rechazó el cierre") +
-                                    " y no se confirmó la cancelación del corte del UPS.")
-                if uncertain:
-                    self._event("windows_action_unconfirmed", "El resultado de la solicitud a Windows es incierto; una transición observada impide repetirla o enviar controles al despertar.")
-                    if (windows_invoked or attempted_ups) and self.system_power_status()["generation"] != power_generation:
-                        # The command's wait crossed sleep/resume. Do not turn
-                        # an observed transition into a false policy failure.
-                        return
-                raise
+                        self._ups_error = "No se pudo registrar la solicitud de Windows: " + str(exc)[:200]
+                try:
+                    if windows_failure is not None:
+                        raise windows_failure
+                except Exception:
+                    uncertain = (isinstance(windows_failure, WindowsActionUnconfirmed) or self._power_gate.is_set()
+                                 or not self._read_generation_current(power_generation))
+                    self._windows_request = "unconfirmed" if uncertain else "failed"
+                    if attempted_ups and (self._power_gate.is_set() or not self._read_generation_current(power_generation)):
+                        # Windows may already be entering sleep independently. Do
+                        # not send controls across that boundary or replay on wake.
+                        self._ups_error = "Windows cambió de estado con una operación propia del UPS pendiente; requiere revisión."
+                        self._event("ups_poweroff_unconfirmed", self._ups_error)
+                    elif attempted_ups:
+                        try:
+                            cancellation = self._cancel_own_ups_after_windows_failure()
+                            self._event("ups_poweroff_cancel_requested", "Cancelación del corte del UPS solicitada; pendiente de corroborar.",
+                                        {"state": cancellation.get("state")})
+                        except Exception as exc:
+                            self._ups_error = str(exc)[:300]
+                            self._event("ups_poweroff_unconfirmed", ("No se confirmó la solicitud a Windows" if uncertain else "Windows rechazó el cierre") +
+                                        " y no se confirmó la cancelación del corte del UPS.")
+                    if uncertain:
+                        self._event("windows_action_unconfirmed", "El resultado de la solicitud a Windows es incierto; una transición observada impide repetirla o enviar controles al despertar.")
+                        if (windows_invoked or attempted_ups) and self.system_power_status()["generation"] != power_generation:
+                            # The command's wait crossed sleep/resume. Do not turn
+                            # an observed transition into a false policy failure.
+                            return
+                    raise
+            finally:
+                if ups_io_paused:
+                    self._cancel_test_io.clear()
+                    self._poll_wake.set()
 
     @staticmethod
     def _fresh_sample(sample):

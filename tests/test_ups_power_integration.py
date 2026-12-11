@@ -304,6 +304,74 @@ class UpsPowerIntegrationTests(unittest.TestCase):
         self.assertEqual(cancelled["protection"]["state"], "idle")
         self.factory.assert_not_called()
 
+    def test_automatic_ups_arm_and_emergency_cancel_serialize_usb_against_polling(self):
+        observed = []
+
+        def submit(delay):
+            observed.append(("arm", self.monitor._cancel_test_io.is_set(), self.monitor._read_lock.locked()))
+            return {"state": "submitted"}
+
+        def read_after_failure():
+            observed.append(("cancel_read", self.monitor._cancel_test_io.is_set(), self.monitor._read_lock.locked()))
+            return sample(after=self.coordinator.status()["submitted_at"],
+                          on_battery=None, raw_status="Shutdown mode", raw_flags={"status_hex": "8B"})
+
+        def cancel_shutdown():
+            observed.append(("cancel_usb", self.monitor._cancel_test_io.is_set(), self.monitor._read_lock.locked()))
+            return {"state": "submitted"}
+
+        self.transport.submit_shutdown.side_effect = submit
+        self.adapter.read.side_effect = read_after_failure
+        self.transport.cancel_shutdown.side_effect = cancel_shutdown
+        self.action.side_effect = RuntimeError("Windows rejected")
+        self.monitor.set_policy({"enabled": True, "ups_poweroff": True})
+        self.monitor._poll_wake.clear()
+        with self.assertRaises(RuntimeError):
+            self.monitor._act("shutdown")
+        self.assertEqual(observed, [
+            ("arm", True, True),
+            ("cancel_read", True, True),
+            ("cancel_usb", True, True),
+        ])
+        self.assertFalse(self.monitor._cancel_test_io.is_set())
+        self.assertFalse(self.monitor._read_lock.locked())
+        self.assertTrue(self.monitor._poll_wake.is_set())
+
+    def test_busy_usb_reader_blocks_ups_poweroff_without_blocking_windows_action(self):
+        self.monitor.set_policy({"enabled": True, "ups_poweroff": True})
+        self.monitor._UPS_CONTROL_LOCK_TIMEOUT = 0.02
+        self.monitor._read_lock.acquire()
+        try:
+            self.monitor._act("hibernate")
+        finally:
+            self.monitor._read_lock.release()
+        self.action.assert_called_once_with("hibernate")
+        self.transport.submit_shutdown.assert_not_called()
+        self.assertFalse(self.monitor._cancel_test_io.is_set())
+        blocked = [e for e in self.store.events() if e["kind"] == "ups_poweroff_blocked"]
+        self.assertTrue(blocked)
+        self.assertEqual(blocked[0]["data"]["reason_code"], "reader_busy")
+        self.assertEqual(self.monitor.ups_power_status()["last_block"]["reason_code"], "reader_busy")
+
+    def test_direct_emergency_cancel_pauses_polling_and_holds_read_lock_across_read_and_cancel(self):
+        self.monitor.set_policy({"enabled": True, "ups_poweroff": True})
+        self.monitor._act("shutdown")
+        observed = []
+        self.adapter.read.side_effect = lambda: (
+            observed.append(("read", self.monitor._cancel_test_io.is_set(), self.monitor._read_lock.locked()))
+            or sample(after=self.coordinator.status()["submitted_at"],
+                      on_battery=None, raw_status="Shutdown mode", raw_flags={"status_hex": "8B"}))
+        self.transport.cancel_shutdown.side_effect = lambda: (
+            observed.append(("cancel", self.monitor._cancel_test_io.is_set(), self.monitor._read_lock.locked()))
+            or {"state": "submitted"})
+        self.monitor._poll_wake.clear()
+        result = self.monitor._cancel_own_ups_after_windows_failure()
+        self.assertEqual(result["state"], "cancel_submitted")
+        self.assertEqual(observed, [("read", True, True), ("cancel", True, True)])
+        self.assertFalse(self.monitor._cancel_test_io.is_set())
+        self.assertFalse(self.monitor._read_lock.locked())
+        self.assertTrue(self.monitor._poll_wake.is_set())
+
 
 if __name__ == "__main__":
     unittest.main()
