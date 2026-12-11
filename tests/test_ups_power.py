@@ -830,6 +830,30 @@ class UpsPowerCoordinatorTests(unittest.TestCase):
         self.transport.submit_shutdown.assert_called_once()
         self.transport.cancel_shutdown.assert_not_called()
 
+    def test_validated_automatic_restart_profile_exposes_observed_and_accepted_restart_fields(self):
+        profile = sequence_profile()
+        coordinator = self.make(profiles={profile["profile_id"]: profile})
+        caps = coordinator.capabilities(device=DEVICE, action="hibernate")
+        self.assertTrue(caps["available"])
+        self.assertEqual(caps["restart_behavior"], "automatic_on_mains")
+        self.assertTrue(caps["restart_behavior_verified"])
+        self.assertTrue(caps["restart_behavior_observed"])
+        self.assertTrue(caps["automatic_restart_accepted"])
+        self.assertFalse(caps["manual_restart"])
+
+    def test_usb_port_change_explains_fingerprint_mismatch_without_relaxing_match(self):
+        profile = sequence_profile()
+        coordinator = self.make(profiles={profile["profile_id"]: profile})
+        moved_usb = {**DEVICE, "path": r"\\?\hid#vid_0665&pid_5161#moved-usb-port"}
+        caps = coordinator.capabilities(device=moved_usb, action="hibernate")
+        self.assertFalse(caps["available"])
+        self.assertEqual(caps["validation"], "profile_unvalidated")
+        self.assertIn("puerto USB", caps["reason"])
+        self.assertNotIn("automatic_restart_accepted", caps)
+        with self.assertRaises(UpsPowerBlocked):
+            coordinator.arm("hibernate", device=moved_usb, sample=self.sequence_sample(),
+                            sequence_evidence=self.sequence_evidence(), delay_seconds=60)
+
 
 if __name__ == "__main__":
     unittest.main()

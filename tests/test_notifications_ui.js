@@ -4265,3 +4265,43 @@ test("all webhook delivery states are readable and untrusted event names and res
   assert.equal(ui.get("webhook-deliveries-empty").hidden, false);
   assert.equal(ui.get("webhook-deliveries-scroll").hidden, true);
 });
+
+test("switching action to hibernate unlocks UPS poweroff immediately using can_configure_by_action for a single save", async () => {
+  const { ui, data } = await currentUi();
+  data.policy = { ...data.policy, enabled: false, action: "shutdown", ups_poweroff: false };
+  data.ups_poweroff = {
+    available: false, can_configure: false,
+    can_configure_by_action: { shutdown: false, hibernate: true },
+    validation: "profile_unvalidated", state: "blocked",
+    reason: "Solo se validó hibernación en esta unidad.",
+    restart_behavior: "automatic_on_mains", restart_behavior_observed: true,
+    automatic_restart_accepted: true, manual_restart: false,
+    operation: { state: "idle" },
+  };
+  await pushStatus(ui, data);
+  assert.equal(ui.get("policy-action").value, "shutdown");
+  assert.equal(ui.get("policy-ups-poweroff").disabled, true);
+  assert.match(ui.get("ups-power-restart-summary").textContent, /Retorno automático/);
+
+  ui.get("policy-action").value = "hibernate";
+  ui.get("policy-action").emit("change");
+  assert.equal(ui.get("policy-ups-poweroff").disabled, false);
+
+  ui.get("policy-ups-poweroff").checked = true;
+  ui.get("policy-form").emit("input");
+  const pending = ui.get("policy-form").emit("submit");
+  const call = ui.calls.at(-1);
+  assert.equal(call.url, "/api/policy");
+  const body = JSON.parse(call.options.body);
+  assert.equal(body.action, "hibernate");
+  assert.equal(body.ups_poweroff, true);
+  assert.equal(body.ups_poweroff_delay_seconds, 180);
+  call.respond({
+    ...data,
+    policy: { ...data.policy, action: "hibernate", ups_poweroff: true },
+    ups_poweroff: { ...data.ups_poweroff, available: true, can_configure: true, state: "idle", reason: null },
+  });
+  await pending;
+  assert.equal(ui.get("policy-ups-poweroff").checked, true);
+  assert.equal(ui.get("policy-ups-poweroff").disabled, false);
+});

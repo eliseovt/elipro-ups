@@ -247,13 +247,16 @@ def _profile_evidence(profile, action):
     return delay, reserve
 
 
-def profile_matches_device(profile, device):
+def _device_hardware_matches(profile, device):
     if not isinstance(device, dict):
         return False
     return (all(type(device.get(key)) is int and device[key] == profile.get(key) for key in _DEVICE_FIELDS)
             and device.get("protocol", profile.get("protocol")) == profile.get("protocol")
-            and isinstance(device.get("path"), str) and bool(device["path"])
-            and device_fingerprint(device) == profile.get("device_fingerprint"))
+            and isinstance(device.get("path"), str) and bool(device["path"]))
+
+
+def profile_matches_device(profile, device):
+    return _device_hardware_matches(profile, device) and device_fingerprint(device) == profile.get("device_fingerprint")
 
 
 def validated_control_profile(profile_id, profiles=None):
@@ -639,15 +642,22 @@ class UpsPowerCoordinator:
 
     def _profile(self, device=None, action="shutdown"):
         reasons = []
+        fingerprint_mismatch = False
         for profile_id in self._profiles:
             try:
                 profile = validated_control_profile(profile_id, self._profiles)
                 delay, reserve = _profile_evidence(profile, action)
                 if device is not None and not profile_matches_device(profile, device):
+                    if _device_hardware_matches(profile, device):
+                        fingerprint_mismatch = True
                     continue
                 return profile, delay, reserve
             except UpsPowerBlocked as exc:
                 reasons.append(str(exc))
+        if fingerprint_mismatch:
+            raise UpsPowerBlocked(
+                "La huella USB de esta unidad no coincide con el perfil validado (cambiar el UPS de puerto USB modifica su huella). "
+                "Vuelve al puerto USB validado o actualiza el perfil de control.")
         raise UpsPowerBlocked(reasons[0] if reasons else "Perfil de control pendiente de validar en este equipo; el corte está bloqueado.")
 
     def capabilities(self, device=None, action="shutdown", delay_seconds=None):
@@ -669,7 +679,9 @@ class UpsPowerCoordinator:
             result.update(available=True, validation="validated", profile_id=profile["profile_id"],
                           device_fingerprint=profile["device_fingerprint"],
                           delay_seconds=selected, reserve_seconds=reserve, manual_restart=behavior == "manual_only",
-                          restart_behavior=behavior,
+                          restart_behavior=behavior, restart_behavior_verified=True,
+                          **({"restart_behavior_observed": True, "automatic_restart_accepted": True}
+                             if behavior == "automatic_on_mains" else {}),
                           low_battery_cutoff_behavior=profile["low_battery_cutoff_behavior"], reserve_asof="battery_start",
                           validated_max_load_percent=profile["action_validation"][action].get("validated_max_load_percent"),
                           reserve_baseline=copy.deepcopy(profile["action_validation"][action].get("reserve_baseline")),

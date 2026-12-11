@@ -671,7 +671,13 @@
     $("test-shutdown").disabled = unavailable || busy || enabled || state.policyDirty || !!transition || physicalTest;
     $("policy-form").querySelectorAll("input, select").forEach((field) => { field.disabled = busy || physicalTest; });
     $("policy-enabled").disabled = busy || physicalTest;
-    const canConfigureUps = typeof state.status?.ups_poweroff?.can_configure === "boolean" ? state.status.ups_poweroff.can_configure : state.status?.ups_poweroff?.available === true;
+    const ups = state.status?.ups_poweroff;
+    const rawAction = $("policy-action").value || state.status?.policy?.action;
+    const draftAction = rawAction === "shutdown" ? "shutdown" : rawAction === "hibernate" ? "hibernate" : null;
+    const byAction = ups?.can_configure_by_action;
+    const canConfigureUps = draftAction && byAction && typeof byAction[draftAction] === "boolean"
+      ? byAction[draftAction]
+      : typeof ups?.can_configure === "boolean" ? ups.can_configure : ups?.available === true;
     $("policy-ups-poweroff").disabled = unavailable || busy || physicalTest || (!canConfigureUps && !$("policy-ups-poweroff").checked);
     $("ups-power-review-ack").disabled = !upsPowerCanReview();
     $("ups-power-review-submit").disabled = !upsPowerCanReview() || !$("ups-power-review-ack").checked;
@@ -2083,6 +2089,7 @@
     renderUpsPoweroff();
   }
   $("policy-form").addEventListener("input", policyInput);
+  $("policy-action").addEventListener("change", policyInput);
   $("policy-enabled").addEventListener("input", policyInput);
   $("webhooks-form").addEventListener("input", () => {
     state.webhooksDirty = !webhookSettingsMatch(webhookDraft(), state.status?.webhooks?.settings);

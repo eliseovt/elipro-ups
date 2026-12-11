@@ -788,10 +788,26 @@ class Monitor:
             result.update(available=False, reason_code="native_source_required", reason="El corte del UPS requiere lectura USB nativa; puente y simulación no envían controles.")
         elif device is None or self.connection != "connected" or not self._fresh_sample(self.sample):
             result.update(available=False, reason_code="telemetry_unavailable", reason="El corte del UPS requiere identidad y lecturas USB recientes.")
-        result["can_configure"] = (result["available"] is True and native and self.allow_ups_poweroff
-                                   and not self.power_actions_blocked and not self.stop_event.is_set()
-                                   and not self._power_gate.is_set() and not self.physical_test_pending()
-                                   and operation.get("state") in ("idle", "cancelled", "completed"))
+        base_can_configure = (native and device is not None and self.connection == "connected"
+                              and self._fresh_sample(self.sample) and self.allow_ups_poweroff
+                              and not self.power_actions_blocked and not self.stop_event.is_set()
+                              and not self._power_gate.is_set() and not self.physical_test_pending()
+                              and operation.get("state") in ("idle", "cancelled", "completed"))
+        result["can_configure"] = result["available"] is True and base_can_configure
+        can_configure_by_action = {}
+        for candidate in ("shutdown", "hibernate"):
+            if candidate == action:
+                can_configure_by_action[candidate] = result["can_configure"]
+            elif not base_can_configure:
+                can_configure_by_action[candidate] = False
+            else:
+                try:
+                    other = self.ups_power.capabilities(device=device, action=candidate,
+                                                        delay_seconds=policy["ups_poweroff_delay_seconds"])
+                    can_configure_by_action[candidate] = isinstance(other, dict) and other.get("available") is True
+                except Exception:
+                    can_configure_by_action[candidate] = False
+        result["can_configure_by_action"] = can_configure_by_action
         if operation.get("state") in ("review_required", "arming", "submitted", "armed", "uncertain", "cancelling", "cancel_submitted"):
             result.update(available=False, reason_code="previous_operation_pending", reason=operation.get("reason", "La operación anterior del UPS requiere revisión."))
         if self.physical_test_pending():

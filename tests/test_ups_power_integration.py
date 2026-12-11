@@ -372,6 +372,24 @@ class UpsPowerIntegrationTests(unittest.TestCase):
         self.assertFalse(self.monitor._read_lock.locked())
         self.assertTrue(self.monitor._poll_wake.is_set())
 
+    def test_can_configure_by_action_exposes_hibernate_availability_from_default_shutdown_policy(self):
+        hibernate_only = profile()
+        del hibernate_only["action_validation"]["shutdown"]
+        coordinator = UpsPowerCoordinator(Path(self.directory.name) / "hibernate-only.json",
+            validated_profiles={hibernate_only["profile_id"]: hibernate_only}, transport_factory=self.factory)
+        monitor = Monitor(self.store, self.adapter, allow_ups_poweroff=True,
+                          ups_power=coordinator, action_callback=self.action)
+        monitor.sample, monitor.connection = sample(), "connected"
+        status = monitor.ups_power_status()
+        self.assertEqual(monitor.engine.policy["action"], "shutdown")
+        self.assertFalse(status["can_configure"])
+        self.assertEqual(status["can_configure_by_action"], {"shutdown": False, "hibernate": True})
+        # Single save switching to hibernate + ups_poweroff succeeds directly.
+        saved = monitor.set_policy({"enabled": True, "action": "hibernate", "ups_poweroff": True})
+        self.assertTrue(saved["policy"]["ups_poweroff"])
+        self.assertEqual(saved["policy"]["action"], "hibernate")
+        self.assertTrue(saved["ups_poweroff"]["can_configure"])
+
 
 if __name__ == "__main__":
     unittest.main()
