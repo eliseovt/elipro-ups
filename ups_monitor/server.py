@@ -1631,6 +1631,7 @@ class Monitor:
                 phase = self.test_ups_simulation["phase"]
                 simulation = True
             actionable_countdown = not simulation and self._countdown_actionable(raw)
+            pending_real_countdown = not simulation and self._countdown_cancellable_on_request(raw)
             return {
                 "csrf_token": self.csrf_token,
                 "connection": {"state": self.connection, "source": self.adapter.source,
@@ -1655,7 +1656,7 @@ class Monitor:
                                "phase": phase, "windows_request": self._windows_request,
                                "cancelable": (state == "countdown" and phase == "windows_countdown"
                                               if simulation else actionable_countdown),
-                               "countdown_id": raw.get("countdown_id") if actionable_countdown else None,
+                               "countdown_id": raw.get("countdown_id") if (actionable_countdown or pending_real_countdown) else None,
                                "valid_for_ms": raw.get("countdown_valid_for_ms", 0) if actionable_countdown else 0,
                                "countdown_remaining": remaining, "simulation": simulation,
                                "deadline": iso_utc(datetime.now(timezone.utc) + timedelta(seconds=remaining)) if remaining else None},

@@ -279,6 +279,8 @@
     }
   }
 
+  const COUNTDOWN_REFRESH_GRACE_MS = 4000;
+
   function syncCountdownView(protection, elapsed = 0) {
     const id = protection?.countdown_id;
     if (protection?.state !== "countdown" || protection.simulation || typeof id !== "string" || !/^[a-f0-9]{32}$/.test(id)) {
@@ -289,17 +291,44 @@
     const seconds = finite(protection.countdown_remaining) ? protection.countdown_remaining
       : Math.max(0, ((parseDate(protection.deadline)?.getTime() ?? Date.now()) - Date.now()) / 1000);
     const deadline = now + Math.max(0, seconds * 1000 - elapsed);
-    state.countdownView = { id, deadline: state.countdownView?.id === id ? Math.min(state.countdownView.deadline, deadline) : deadline,
-      freshUntil: now + Math.max(0, Math.min(3000, finite(protection.valid_for_ms) ? protection.valid_for_ms : 0) - elapsed) };
+    const sameEpisode = state.countdownView?.id === id;
+    const validMs = Math.max(0, Math.min(3000, finite(protection.valid_for_ms) ? protection.valid_for_ms : 0) - elapsed);
+    if (validMs > 0) {
+      const confirmedCancelable = protection.cancelable !== false;
+      state.countdownView = {
+        id,
+        deadline: sameEpisode ? Math.min(state.countdownView.deadline, deadline) : deadline,
+        freshUntil: confirmedCancelable ? now + validMs : now,
+        confirmedCancelable,
+      };
+      return;
+    }
+    if (sameEpisode) {
+      // Preserve prior confirmation across a brief refresh gap without extending its lease.
+      state.countdownView = {
+        id,
+        deadline: Math.min(state.countdownView.deadline, deadline),
+        freshUntil: state.countdownView.freshUntil,
+        confirmedCancelable: state.countdownView.confirmedCancelable,
+      };
+      return;
+    }
+    state.countdownView = { id, deadline, freshUntil: now, confirmedCancelable: false };
+  }
+
+  function countdownWithinCancelWindow(protection = state.status?.protection) {
+    if (!state.serviceAvailable || protection?.state !== "countdown" || protection.simulation) return false;
+    const view = state.countdownView;
+    if (!view || view.id !== protection.countdown_id || !view.confirmedCancelable) return false;
+    return monotonicNow() < Math.min(view.deadline, view.freshUntil + COUNTDOWN_REFRESH_GRACE_MS);
   }
 
   function canCancelCountdown() {
     const protection = state.status?.protection;
     if (!state.serviceAvailable || !state.token || state.mutation || protection?.state !== "countdown"
-        || protection.cancelable === false || simulationPhase() === "ups_delay") return false;
-    if (protection.simulation) return true;
-    const view = state.countdownView;
-    return !!view && view.id === protection.countdown_id && monotonicNow() < Math.min(view.deadline, view.freshUntil);
+        || simulationPhase() === "ups_delay") return false;
+    if (protection.simulation) return protection.cancelable !== false;
+    return countdownWithinCancelWindow(protection);
   }
 
   function renderCriticalCountdown() {
@@ -314,7 +343,9 @@
     $("critical-sequence-note").hidden = !state.criticalOpen || !sequenceNote;
     setText("critical-sequence-note", sequenceNote);
     const visible = state.criticalOpen && !state.stopAcknowledged && protection?.state === "countdown";
-    const cancelable = protection?.cancelable !== false && phase !== "ups_delay";
+    const previouslyCancelable = !protection?.simulation && !!state.countdownView
+      && state.countdownView.id === protection?.countdown_id && state.countdownView.confirmedCancelable;
+    const cancelable = phase !== "ups_delay" && (protection?.cancelable !== false || previouslyCancelable);
     $("critical-countdown").hidden = !visible;
     $("critical-cancel").hidden = !visible || !cancelable;
     if (!visible) { state.criticalCountdownVisible = false; return; }
@@ -430,8 +461,7 @@
     const dominantCountdown = countdown && !protection.simulation && !state.criticalCountdownAcknowledged
       && (!items.length || items[0].definition.kind === "policy_countdown" || itemPriority(items[0]) < 3);
     if (dominantCountdown) {
-      const confirmed = state.serviceAvailable && !!state.countdownView
-        && monotonicNow() < Math.min(state.countdownView.deadline, state.countdownView.freshUntil);
+      const confirmed = countdownWithinCancelWindow(protection);
       title = !confirmed ? "Cuenta atrás sin confirmar" : state.status?.policy?.action === "hibernate" ? "Hibernación programada" : "Apagado programado";
       description = `${protection.reason || "Se alcanzó un límite de protección."} Guarda tu trabajo. ${confirmed ? "Puedes cancelar esta cuenta mientras siga vigente." : "La cuenta atrás puede seguir activa; su cancelación no está confirmada."}`;
     }

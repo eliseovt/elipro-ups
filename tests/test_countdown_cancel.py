@@ -352,6 +352,20 @@ class CountdownCancellationApiTests(unittest.TestCase):
         self.assertEqual(self.monitor.engine.status()["state"], "countdown")
         self.action.assert_not_called()
 
+    def test_snapshot_preserves_episode_id_across_brief_lease_gap_without_extending_validity(self):
+        self.clock.now += 3.2
+        snap = self.monitor.snapshot()["protection"]
+        self.assertEqual(snap["state"], "countdown")
+        self.assertEqual(snap["countdown_id"], self.identifier)
+        self.assertEqual(snap["valid_for_ms"], 0)
+        self.assertFalse(snap["cancelable"])
+        self.monitor.connection = "disconnected"
+        self.assertIsNone(self.monitor.snapshot()["protection"]["countdown_id"])
+        self.monitor.connection = "connected"
+        self.monitor.sample["timestamp"] = iso_utc(datetime.now(timezone.utc) - timedelta(seconds=16))
+        self.assertIsNone(self.monitor.snapshot()["protection"]["countdown_id"])
+        self.action.assert_not_called()
+
     def test_suspension_or_pending_health_failure_disables_native_cancellation(self):
         self.monitor._power_gate.set()
         self.assertIsNone(self.monitor.snapshot()["protection"]["countdown_id"])

@@ -2239,19 +2239,64 @@ test("a real countdown without an episode identity cannot use the general cancel
   assert.equal(ui.calls.some((call) => call.options.method === "POST"), false);
 });
 
-test("native-style countdown freshness also disables panel cancellation after three seconds without resolving the incident", async () => {
+test("native-style countdown refresh grace keeps panel cancellation usable briefly and disables after grace without resolving the incident", async () => {
   const { ui, data } = await currentUi();
   data.notifications.pending = [pendingNotice(ui, { kind: "policy_countdown", priority: 3 })];
   data.protection = { state: "countdown", simulation: false, countdown_remaining: 30 };
   await pushStatus(ui, data);
+  const id = data.protection.countdown_id;
   assert.equal(ui.get("critical-cancel").disabled, false);
-  ui.advance(3000); ui.tick();
+  // After the 3s lease expires, a brief 4s refresh grace (matching WindowsNotifier)
+  // keeps the same previously confirmed episode cancelable without extending validity.
+  ui.advance(3200); ui.tick();
+  assert.equal(ui.get("critical-cancel").hidden, false);
+  assert.equal(ui.get("critical-cancel").disabled, false);
+  assert.equal(ui.get("critical-title").textContent, "Apagado programado");
+  // An expired snapshot (valid_for_ms=0, cancelable=false) with the same episode id
+  // must neither hide the button early nor renew the lease.
+  data.protection = { state: "countdown", simulation: false, countdown_id: id, valid_for_ms: 0, cancelable: false, countdown_remaining: 27 };
+  await pushStatus(ui, data);
+  assert.equal(ui.get("critical-cancel").hidden, false);
+  assert.equal(ui.get("critical-cancel").disabled, false);
+  ui.advance(3800); ui.tick();
   assert.equal(ui.get("critical-cancel").disabled, true);
   assert.equal(ui.get("critical-title").textContent, "Cuenta atrás sin confirmar");
   assert.equal(ui.get("critical-dialog").open, true);
   assert.equal(data.notifications.pending.length, 1);
   await ui.get("critical-cancel").emit("click");
   assert.equal(ui.calls.some((call) => call.options.method === "POST"), false);
+});
+
+test("panel sends guarded cancellation during brief refresh gap and disables immediately on service loss or null episode", async () => {
+  const { ui, data } = await currentUi();
+  data.protection = { state: "countdown", simulation: false, countdown_remaining: 30 };
+  await pushStatus(ui, data);
+  const id = data.protection.countdown_id;
+  ui.advance(3500);
+  data.protection = { state: "countdown", simulation: false, countdown_id: id, valid_for_ms: 0, cancelable: false, countdown_remaining: 26 };
+  await pushStatus(ui, data);
+  assert.equal(ui.get("critical-cancel").hidden, false);
+  assert.equal(ui.get("critical-cancel").disabled, false);
+  const pending = ui.get("critical-cancel").emit("click");
+  const call = ui.calls.at(-1);
+  assert.equal(call.url, "/api/protection/countdown/cancel");
+  assert.deepEqual(JSON.parse(call.options.body), { countdown_id: id });
+  call.respond({ ...data, protection: { state: "cancelled", simulation: false, countdown_id: null, valid_for_ms: 0, cancelable: false }, cancelled_countdown_id: id });
+  await pending;
+
+  // A new episode that never received a fresh cancelable lease stays hidden/disabled,
+  // and losing service immediately disables cancellation even inside grace.
+  data.protection = { state: "countdown", simulation: false, countdown_id: "b".repeat(32), valid_for_ms: 0, cancelable: false, countdown_remaining: 25 };
+  await pushStatus(ui, data);
+  assert.equal(ui.get("critical-cancel").hidden, true);
+  assert.equal(ui.get("critical-cancel").disabled, true);
+  data.protection = { state: "countdown", simulation: false, countdown_id: "c".repeat(32), valid_for_ms: 3000, cancelable: true, countdown_remaining: 25 };
+  await pushStatus(ui, data);
+  assert.equal(ui.get("critical-cancel").disabled, false);
+  ui.poll();
+  ui.calls.at(-1).reject(new TypeError("offline"));
+  await flush();
+  assert.equal(ui.get("critical-cancel").disabled, true);
 });
 
 test("real cancellation requires a matching confirmation and never retries through the legacy endpoint", async () => {
