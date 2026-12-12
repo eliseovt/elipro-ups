@@ -74,6 +74,7 @@ def _probe_forza_reply():
     Negative UDP responses are diagnostic details only; none authorizes USB or
     overrides the ownership table. Socket setup and close errors remain unknown.
     """
+    result = None
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
             probe.settimeout(0.3)
@@ -90,9 +91,11 @@ def _probe_forza_reply():
                     reason = ForzaProbeReason.EMPTY_REPLY if reply == b"" else ForzaProbeReason.UNEXPECTED_REPLY
                     result = ForzaProbeResult("unknown", reason)
     except OSError as exc:
-        # A close failure overrides even a candidate "absent" from the query:
-        # uncertainty about any resource operation must keep native USB blocked.
-        return _probe_error_result(exc)
+        # Keep both the socket error and any positive reply received before close.
+        failure = _probe_error_result(exc)
+        if result is not None and result.state == "active":
+            return replace(failure, reply_reason=result.reason)
+        return failure
     return result
 
 
@@ -114,7 +117,10 @@ def probe_forza_monitor():
     reply = _probe_forza_reply()
     if reply.state == "active":
         return replace(reply, pids=ownership.pids)
-    if browser_only_owners(ownership.pids, udp_port_occupancy):
+    if reply.reply_reason == ForzaProbeReason.RECOGNIZED_REPLY:
+        return replace(reply, state="active", reason=reply.reply_reason, reply_reason=reply.reason, pids=ownership.pids)
+    if (reply.reason not in (ForzaProbeReason.SOCKET_ERROR, ForzaProbeReason.PERMISSION_DENIED)
+            and browser_only_owners(ownership.pids, udp_port_occupancy)):
         return ForzaProbeResult("absent", ForzaProbeReason.ENDPOINT_BROWSER_ONLY,
                                 pids=ownership.pids, reply_reason=reply.reason)
     # UDP silence alone can never override a bound Windows endpoint.

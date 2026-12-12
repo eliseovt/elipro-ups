@@ -158,6 +158,22 @@ class BrowserOwnerTests(unittest.TestCase):
 
 
 class BrowserProbeTests(unittest.TestCase):
+    def test_socket_close_failure_never_allows_browser_exception(self):
+        for reply in (b"monitorOK", b""):
+            with self.subTest(reply=reply):
+                channel = Mock()
+                channel.recv.return_value = reply
+                context = Mock(__enter__=Mock(return_value=channel),
+                               __exit__=Mock(side_effect=OSError(10061, "close failed")))
+                with patch("ups_monitor.native_adapter.udp_port_occupancy", return_value=OCCUPIED), \
+                        patch("ups_monitor.native_adapter.socket.socket", return_value=context), \
+                        patch("ups_monitor.native_adapter.browser_only_owners", return_value=True) as browser:
+                    result = probe_forza_monitor()
+                browser.assert_not_called()
+                self.assertEqual(result.state, "active" if reply else "unknown")
+                self.assertEqual(result.reply_reason, ForzaProbeReason.SOCKET_ERROR)
+                self.assertEqual(result.pids, OWNERS)
+
     def test_confirmed_browser_exception_preserves_bounded_diagnostic_evidence(self):
         reply = Mock(state="unknown", reason=ForzaProbeReason.TIMEOUT, winerror=None, errno=None)
         with patch("ups_monitor.native_adapter.udp_port_occupancy", return_value=OCCUPIED) as table, \
