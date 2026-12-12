@@ -147,10 +147,20 @@ class BatteryTestApiTests(unittest.TestCase):
         self.action.assert_called_once_with("hibernate")
         self.usb.cancel_after_windows_failure.assert_not_called()
 
-    def test_rejected_windows_request_attempts_only_owned_cancel(self):
+    def run_failed_request(self, failure, *, observation_delay_ms=1):
         self.battery()
-        self.action.side_effect = RuntimeError("Windows rejected")
-        result = self.monitor.run_ups_battery_test(acknowledge_risk=True)
+        self.action.side_effect = failure
+        # Fast Windows runners can return the same UTC tick for both USB reads.
+        # Model the observation relative to the recorded submission explicitly.
+        submitted = datetime.now(timezone.utc)
+        observed = submitted + timedelta(milliseconds=observation_delay_ms)
+        readings = [{**self.sample(), "timestamp": iso_utc(moment)} for moment in (submitted, observed)]
+        with patch("ups_monitor.ups_battery_test._stamp", return_value=iso_utc(submitted)), \
+                patch.object(self.adapter, "read", side_effect=readings):
+            return self.monitor.run_ups_battery_test(acknowledge_risk=True)
+
+    def test_rejected_windows_request_attempts_only_owned_cancel(self):
+        result = self.run_failed_request(RuntimeError("Windows rejected"))
         self.assertEqual(result["ups_battery_test"]["windows_request"], "failed")
         self.usb.cancel_after_windows_failure.assert_called_once()
         self.usb.submit_test.assert_called_once()
@@ -158,15 +168,20 @@ class BatteryTestApiTests(unittest.TestCase):
             self.monitor.run_ups_battery_test(acknowledge_risk=True)
 
     def test_windows_timeout_without_transition_is_unconfirmed_and_attempts_one_owned_emergency_cancel(self):
-        self.battery()
-        self.action.side_effect = WindowsActionUnconfirmed("No se confirmó la solicitud a Windows")
-        result = self.monitor.run_ups_battery_test(acknowledge_risk=True)
+        result = self.run_failed_request(WindowsActionUnconfirmed("No se confirmó la solicitud a Windows"))
         self.assertEqual(result["ups_battery_test"]["windows_request"], "unconfirmed")
         self.usb.cancel_after_windows_failure.assert_called_once_with()
         self.usb.submit_test.assert_called_once_with()
         self.action.assert_called_once_with("hibernate")
         events = self.store.events()
         self.assertIn("ups_battery_test_windows_unconfirmed", [event["kind"] for event in events])
+
+    def test_windows_timeout_rejects_cancel_evidence_from_the_submission_tick(self):
+        result = self.run_failed_request(WindowsActionUnconfirmed("Sin confirmar"), observation_delay_ms=0)
+        self.assertEqual(result["ups_battery_test"]["windows_request"], "unconfirmed")
+        self.usb.cancel_after_windows_failure.assert_not_called()
+        self.usb.submit_test.assert_called_once_with()
+        self.action.assert_called_once_with("hibernate")
 
     def test_timeout_after_suspend_and_resume_does_not_record_rejection_or_cancel_or_repeat(self):
         self.battery()
