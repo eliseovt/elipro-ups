@@ -129,10 +129,17 @@ class MonitorHealth:
         with self.lock:
             return self.read_started_monotonic is not None and self.clock() - self.read_started_monotonic > seconds
 
-    def progress_stalled(self, seconds):
+    def progress_stalled(self, seconds, *, next_poll_at=None):
         with self.lock:
+            # A read can finish between separate age and activity checks.
+            # Give a scheduled retry one supervisor tick to enter begin_read.
+            if self.read_started_monotonic is not None:
+                return False
+            now = self.clock()
+            if next_poll_at is not None and now <= next_poll_at + 1:
+                return False
             previous = self.last_read_finished_monotonic
-            return self.clock() - (previous if previous is not None else self.started_monotonic) > seconds
+            return now - (previous if previous is not None else self.started_monotonic) > seconds
 
     def snapshot(self):
         with self.lock:

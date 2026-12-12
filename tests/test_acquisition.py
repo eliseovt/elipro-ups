@@ -177,6 +177,34 @@ class AcquisitionTests(unittest.TestCase):
         finally:
             self.monitor.thread = self.monitor.processor_thread = None
 
+    def test_retry_wakeup_has_bounded_scheduler_grace_before_begin_read(self):
+        self.monitor.thread = Mock(is_alive=Mock(return_value=True))
+        try:
+            self.monitor.health.finish_read(False)
+            self.monitor._next_poll_at = 130
+            self.clock.return_value = 130.001
+            self.assertIsNone(self.monitor._health_problem())
+            self.clock.return_value = 131.1
+            self.assertIn("sin procesar lecturas", self.monitor._health_problem()[0])
+        finally:
+            self.monitor.thread = None
+
+    def test_poll_deadline_can_clear_during_supervision(self):
+        self.monitor.thread = Mock(is_alive=Mock(return_value=True))
+        self.monitor._next_poll_at = 130
+
+        def begin_retry():
+            self.monitor._next_poll_at = None
+            return 130.001
+
+        try:
+            self.clock.side_effect = begin_retry
+            self.assertIsNone(self.monitor._health_problem())
+            self.assertIsNone(self.monitor._next_poll_at)
+        finally:
+            self.clock.side_effect = None
+            self.monitor.thread = None
+
     def test_active_read_after_long_backoff_does_not_trigger_false_progress_stall(self):
         self.monitor.thread = Mock(is_alive=Mock(return_value=True))
         self.monitor.processor_thread = Mock(is_alive=Mock(return_value=True))

@@ -1140,6 +1140,7 @@ class Monitor:
 
     def health_status(self):
         status = self.health.snapshot()
+        next_poll_at = self._next_poll_at
         power_state = self.system_power_status()["state"]
         supervisor_failed = self.supervisor_thread is not None and not self.supervisor_thread.is_alive()
         processor_failed = self.processor_thread is not None and not self.processor_thread.is_alive()
@@ -1157,8 +1158,8 @@ class Monitor:
             "processor_alive": self.processor_thread is not None and self.processor_thread.is_alive(),
             "telemetry_buffer": self.telemetry.status(),
             "reconnect_attempts": self._poll_failures,
-            "next_poll_in_seconds": max(0, round(self._next_poll_at - self.health.clock(), 2))
-                if self._next_poll_at is not None else 0,
+            "next_poll_in_seconds": max(0, round(next_poll_at - self.health.clock(), 2))
+                if next_poll_at is not None else 0,
         })
         ownership_status = getattr(type(self.adapter), "ownership_status", None)
         if callable(ownership_status):
@@ -1178,10 +1179,8 @@ class Monitor:
             return ("El procesador lleva más de 15 segundos sin consumir telemetría. Protección suspendida.", "stale", "backend")
         if self.health.read_stalled(15):
             return ("El lector lleva más de 15 segundos sin terminar una lectura. Protección suspendida.", "stale", "backend")
-        waiting_retry = self._next_poll_at is not None and self.health.clock() <= self._next_poll_at
-        if (self.thread is not None and self.health.progress_stalled(15)
-                and not waiting_retry and not self.health.read_in_progress()
-                and not self._cancel_test_io.is_set()):
+        if (self.thread is not None and not self._cancel_test_io.is_set()
+                and self.health.progress_stalled(15, next_poll_at=self._next_poll_at)):
             return ("El lector lleva más de 15 segundos sin procesar lecturas. Protección suspendida.", "stale", "backend")
         sample = self.sample
         if sample is not None and not self._fresh_sample(sample):
