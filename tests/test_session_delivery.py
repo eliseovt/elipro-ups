@@ -3,6 +3,7 @@ import io
 import json
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from email.message import Message
 from pathlib import Path
 from types import SimpleNamespace
@@ -477,6 +478,43 @@ class AgentTests(unittest.TestCase):
         self.assertIsNone(client.token)
         self.assertTrue(agent.loss_reported)
         self.assertIn("No se puede contactar con el servicio", notifier.notify.call_args.args[1])
+
+    def test_requested_exit_after_loss_does_not_announce_recovery(self):
+        client, notifier = Mock(), Mock()
+        client.poll.return_value = {"cursor": 1, "running": False, "exit_requested": True}
+        agent = Agent(client, notifier, session_state=lambda: "active")
+        agent.loss_reported = True
+        agent.step()
+        self.assertTrue(agent.stop_event.is_set())
+        notifier.notify.assert_not_called()
+
+    def test_poll_and_tray_share_refresh_when_both_see_stale_service_token(self):
+        client = LocalClient()
+        client.token = "old" * 16
+        refreshing, poll_seen = threading.Event(), threading.Event()
+        refreshed = "new" * 16
+
+        def open_request(request, timeout):
+            if request.selector == "/api/status":
+                refreshing.set()
+                self.assertTrue(poll_seen.wait(2))
+                return io.BytesIO(json.dumps({"csrf_token": refreshed, "meta": {"runtime_mode": "service"}}).encode())
+            if request.selector == "/api/session/poll":
+                poll_seen.set()
+            if request.headers["X-ups-token"] != refreshed:
+                raise HTTPError(request.full_url, 403, "Expired", {}, io.BytesIO(b"{}"))
+            if request.selector == "/api/session/poll":
+                return io.BytesIO(b'{"cursor":1,"running":true}')
+            return io.BytesIO(b'{"acknowledged":[1]}')
+
+        with patch.object(client.opener, "open", side_effect=open_request) as request, ThreadPoolExecutor(2) as pool:
+            tray = pool.submit(client.acknowledge, [1])
+            self.assertTrue(refreshing.wait(2))
+            poll = pool.submit(client.poll, CLIENT, 0, {"ready": True})
+            self.assertEqual(tray.result(timeout=3), {"acknowledged": [1]})
+            self.assertTrue(poll.result(timeout=3)["running"])
+            self.assertEqual(sum(call.args[0].selector == "/api/status" for call in request.call_args_list), 1)
+            self.assertEqual(client.token, refreshed)
 
     def test_client_refreshes_stale_csrf_token_once_on_403_for_tray_actions(self):
         for method_name, args, path, ok_response in (

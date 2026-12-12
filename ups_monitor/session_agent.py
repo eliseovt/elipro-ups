@@ -98,6 +98,7 @@ class LocalClient:
         self.url = f"http://127.0.0.1:{port}"
         self.opener = build_opener(ProxyHandler({}), _NoRedirect())
         self.token = None
+        self._refresh_lock = threading.Lock()
 
     def _request(self, path, payload=None):
         if path not in {"/api/status", "/api/session/poll", "/api/protection/cancel",
@@ -107,10 +108,11 @@ class LocalClient:
         headers = {"Accept": "application/json"}
         body = None
         if payload is not None:
-            if not self.token:
+            token = self.token
+            if not token:
                 raise ValueError("Monitor no autenticado")
             body = json.dumps(payload, allow_nan=False).encode("utf-8")
-            headers.update({"Content-Type": "application/json", "X-UPS-Token": self.token,
+            headers.update({"Content-Type": "application/json", "X-UPS-Token": token,
                             "Origin": self.url})
         request = Request(self.url + path, data=body, headers=headers,
                           method="GET" if body is None else "POST")
@@ -130,23 +132,39 @@ class LocalClient:
         self.token = token
 
     def poll(self, client_id, after, delivery, *, acks=(), epoch=None, session_state="unknown"):
-        return self._request("/api/session/poll", {"client_id": client_id, "after": after,
-                             "delivery": delivery_diagnostics(delivery), "protocol": 2,
-                             "acks": list(acks), "epoch": epoch, "session_state": session_state})
+        return self._post_authenticated("/api/session/poll", {
+            "client_id": client_id, "after": after, "delivery": delivery_diagnostics(delivery),
+            "protocol": 2, "acks": list(acks), "epoch": epoch, "session_state": session_state})
+
+    def _refresh_token(self, previous):
+        # The tray and poller can receive 403 for the same old service instance.
+        # Share the refresh without serializing ordinary HTTP requests.
+        with self._refresh_lock:
+            if self.token and self.token != previous:
+                return
+            try:
+                self.connect()
+            except (OSError, ValueError):
+                self.token = None
+                raise
 
     def _post_authenticated(self, path, payload):
-        reused_token = bool(self.token)
-        if not reused_token:
-            self.connect()
-        try:
-            return self._request(path, payload)
-        except HTTPError as exc:
-            if exc.code != 403 or not reused_token:
+        previous = self.token
+        # Agent.step establishes its own connection before starting the poll.
+        if not previous and path != "/api/session/poll":
+            self._refresh_token(None)
+        while True:
+            try:
+                return self._request(path, payload)
+            except HTTPError as exc:
+                if exc.code == 403 and previous:
+                    exc.close()
+                    self._refresh_token(previous)
+                    previous = None
+                    continue
+                if path == "/api/service/stop":
+                    self._raise_stop_refusal(exc)
                 raise
-            exc.close()
-            self.token = None
-            self.connect()
-            return self._request(path, payload)
 
     def cancel(self):
         return self._post_authenticated("/api/protection/cancel", {})
@@ -199,22 +217,7 @@ class LocalClient:
         raise ValueError("El servicio rechazó el cierre. Abre el panel y revisa su estado.") from exc
 
     def _stop_monitor(self):
-        reused_token = bool(self.token)
-        if not reused_token:
-            self.connect()
-        try:
-            response = self._request("/api/service/stop", {})
-        except HTTPError as exc:
-            if exc.code == 403 and reused_token:
-                exc.close()
-                self.token = None
-                self.connect()
-                try:
-                    response = self._request("/api/service/stop", {})
-                except HTTPError as retry_exc:
-                    self._raise_stop_refusal(retry_exc)
-            else:
-                self._raise_stop_refusal(exc)
+        response = self._post_authenticated("/api/service/stop", {})
         if (not isinstance(response, dict)
                 or not (response.get("stopped") is True or response.get("stopping") is True)):
             reason = response.get("error") if isinstance(response, dict) else None
@@ -420,7 +423,7 @@ class Agent:
                 self._priorities[delivery_id] = priority
         self.cursor = response["cursor"]
         self._expire_inflight()
-        if self.loss_reported:
+        if self.loss_reported and response.get("running") is True:
             self.notifier.notify("Elipro UPS", "El servicio vuelve a estar disponible. Verifica el estado del UPS en el panel.", sound=False)
         self.had_connection, self.loss_reported = True, False
         self._first_failure = None
@@ -442,6 +445,8 @@ class Agent:
                 try:
                     self.step()
                 except (OSError, ValueError, KeyError, TypeError):
+                    if self.stop_event.is_set():
+                        break
                     self.connected = False
                     self.client.token = None
                     self.cursor = None
