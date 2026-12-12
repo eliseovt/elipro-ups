@@ -671,13 +671,8 @@
     $("test-shutdown").disabled = unavailable || busy || enabled || state.policyDirty || !!transition || physicalTest;
     $("policy-form").querySelectorAll("input, select").forEach((field) => { field.disabled = busy || physicalTest; });
     $("policy-enabled").disabled = busy || physicalTest;
-    const ups = state.status?.ups_poweroff;
-    const rawAction = $("policy-action").value || state.status?.policy?.action;
-    const draftAction = rawAction === "shutdown" ? "shutdown" : rawAction === "hibernate" ? "hibernate" : null;
-    const byAction = ups?.can_configure_by_action;
-    const canConfigureUps = draftAction && byAction && typeof byAction[draftAction] === "boolean"
-      ? byAction[draftAction]
-      : typeof ups?.can_configure === "boolean" ? ups.can_configure : ups?.available === true;
+    const ups = selectedUpsCapability();
+    const canConfigureUps = typeof ups?.can_configure === "boolean" ? ups.can_configure : ups?.available === true;
     $("policy-ups-poweroff").disabled = unavailable || busy || physicalTest || (!canConfigureUps && !$("policy-ups-poweroff").checked);
     $("ups-power-review-ack").disabled = !upsPowerCanReview();
     $("ups-power-review-submit").disabled = !upsPowerCanReview() || !$("ups-power-review-ack").checked;
@@ -1157,12 +1152,33 @@
     updateMutationControls();
   }
 
-  function renderUpsPoweroff() {
+  function selectedUpsCapability() {
     const capability = state.status?.ups_poweroff;
+    const action = protectionDraft().action;
+    if (!capability || action === state.status.policy?.action || !["shutdown", "hibernate"].includes(action)) return capability;
+    const canConfigure = capability.can_configure_by_action?.[action];
+    if (typeof canConfigure !== "boolean") return capability;
+    const preview = capability.action_preview?.action === action ? capability.action_preview : null;
+    // Older monitors expose only the action toggle. Keep shared failures such
+    // as a disconnected UPS, but never borrow readiness from another action.
+    if (!preview && !canConfigure && !capability.can_configure) return capability;
+    const blocked = !canConfigure || preview?.blocked === true;
+    return {
+      ...capability, action, draft: true, can_configure: canConfigure, available: blocked ? false : null,
+      reason: preview?.reason || (blocked ? "El apagado del UPS no está disponible para esta acción." : ""),
+      blockers: preview?.blockers || [], checks: [], sequence_admission: null, reserve_mode: null,
+      state: capability.state === "blocked" && !blocked ? "idle" : capability.state,
+    };
+  }
+
+  function renderUpsPoweroff() {
+    const capability = selectedUpsCapability();
     const automaticRestartObserved = capability?.restart_behavior === "automatic_on_mains" && capability?.restart_behavior_observed === true;
+    const configurableDraft = capability?.draft && capability.available === null;
     const observedSequence = capability?.reserve_mode === "observed_sequence";
     const reason = upsReason(capability?.reason);
     const fallback = !capability ? "Este monitor no informa si puede apagar el UPS."
+      : configurableDraft ? "Puedes activar el apagado del UPS. El monitor comprobará la acción de Windows al guardar."
       : observedSequence && capability.can_configure === true ? "Disponible para configurar; se comprobarán las condiciones antes de actuar."
       : capability.available === true ? "Disponible para esta configuración."
       : capability.validation === "incompatible" ? "Este equipo no es compatible con el apagado del UPS."
@@ -1174,9 +1190,11 @@
     $("ups-power-capability").classList.toggle("ups-power-unavailable", (capability?.can_configure ?? capability?.available) !== true || !state.serviceAvailable);
     setText("ups-power-restart", automaticRestartObserved ? "El UPS enciende sus salidas automáticamente cuando vuelve la luz."
       : capability?.manual_restart_verified === true && capability?.manual_restart === true ? "En esta unidad se verificó el encendido manual de las salidas."
+      : configurableDraft ? "Al guardar podrás consultar cómo vuelven a encenderse las salidas."
       : "El comportamiento de las salidas al regresar la electricidad todavía no está confirmado para esta unidad.");
     setText("ups-power-restart-summary", automaticRestartObserved ? "Retorno automático al volver la luz."
       : capability?.manual_restart_verified === true && capability?.manual_restart === true ? "Retorno manual de las salidas."
+      : configurableDraft ? "Consulta el retorno de las salidas al guardar."
       : "Retorno de las salidas pendiente de confirmar.");
     const policy = protectionDraft();
     setText("ups-power-enabled-label", policy.ups_poweroff === true ? "Activado" : "Desactivado");
@@ -1185,7 +1203,7 @@
     $("ups-power-sequence-warning").hidden = !admissionReason || admissionReason === reason;
     setText("ups-power-sequence-warning", admissionReason && admissionReason !== reason ? admissionReason : "");
     renderUpsPowerConditions(capability);
-    renderProtectionPreview();
+    renderProtectionPreview(capability);
     const states = {
       blocked: observedSequence && capability.can_configure === true ? "La opción del UPS puede guardarse. Antes de programarlo se comprobarán las condiciones recientes." : "El apagado del UPS está bloqueado; se conserva la protección de Windows.",
       pending: "Hay una solicitud de apagado del UPS pendiente. La finalización de Windows no está confirmada.",
@@ -1227,9 +1245,10 @@
     const admission = capability?.sequence_admission;
     const available = state.serviceAvailable && capability?.available === true && admission?.available !== false;
     const confirmed = state.serviceAvailable && typeof capability?.available === "boolean";
+    const configurable = state.serviceAvailable && capability?.draft && capability.available === null;
     const status = $("ups-power-availability");
     status.dataset.state = !confirmed ? "unknown" : available ? "available" : "blocked";
-    status.textContent = !confirmed ? "Sin confirmar" : available ? "Disponible ahora" : "Bloqueado ahora";
+    status.textContent = configurable ? "Configurable" : !confirmed ? "Sin confirmar" : available ? "Disponible ahora" : "Bloqueado ahora";
     setText("ups-power-conditions-note", "Solo estas cuatro condiciones pueden bloquear la orden. El voltaje y la carga no bloquean el apagado; el porcentaje bajo de batería adelanta la protección.");
     const categories = [
       { key: "connection", label: "UPS conectado y compatible", description: "Comprueba que Elipro pueda comunicarse con el UPS por USB y apagarlo.", checks: ["native_source", "source", "identity", "usb_identity", "profile", "connection", "communication", "monitor_running", "operational_profile", "sample_fresh", "qs_status", "power_state"], action: "Comprueba la conexión USB y el estado del monitor." },
@@ -1252,7 +1271,7 @@
       const label = document.createElement("span");
       label.textContent = category.label;
       const result = document.createElement("strong");
-      result.textContent = !confirmedCheck ? "Sin confirmar" : blocked ? "Bloqueado" : "Listo";
+      result.textContent = !confirmedCheck && configurable ? "Al guardar" : !confirmedCheck ? "Sin confirmar" : blocked ? "Bloqueado" : "Listo";
       row.append(label, result);
       const description = document.createElement("small");
       description.className = "ups-power-check-description";
@@ -1343,7 +1362,7 @@
     return `Retardo simulado del UPS de ${numeric(delay)} s desde el envío`;
   }
 
-  function renderProtectionPreview() {
+  function renderProtectionPreview(capability) {
     const policy = protectionDraft();
     const countdown = finite(policy.countdown_seconds) ? policy.countdown_seconds : 15;
     const delay = configuredUpsDelay(policy);
@@ -1356,10 +1375,10 @@
     setText("policy-countdown-label", hibernate ? "Tiempo antes de hibernar" : "Tiempo antes de apagar");
     setText("policy-countdown-note", `Puedes cancelar durante estos ${numeric(countdown)} segundos.`);
     setText("protection-preview-ups", policy.ups_poweroff === true ? `+${runtimeLabel(delay)}` : "El UPS permanece encendido");
-    const capability = state.status?.ups_poweroff;
     const currentlyBlocked = state.serviceAvailable && (capability?.available === false || capability?.sequence_admission?.available === false);
     setText("protection-preview-ups-detail", policy.ups_poweroff !== true ? "No se programa un corte adicional."
       : currentlyBlocked ? "Ahora está bloqueado. Revisa las condiciones del UPS."
+      : capability?.draft ? "El monitor verificará las condiciones al guardar."
       : "Corte programado del UPS.");
   }
 

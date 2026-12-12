@@ -68,6 +68,47 @@ class ObservedSequenceIntegrationTests(unittest.TestCase):
         self.assertEqual(operation["sequence_evidence"]["countdown_seconds"], 10)
         self.assertTrue(operation["submission_complete"])
 
+    def test_shutdown_snapshot_previews_hibernation_without_probing_or_changing_active_policy(self):
+        self.monitor.set_policy(DEFAULT_POLICY)
+        self.monitor._process_sample(self.sample(False))
+        with patch.object(self.monitor, "_windows_readiness_probe") as probe, \
+                patch.object(self.monitor.ups_sequence, "status") as sequence:
+            status = self.monitor.snapshot()["ups_poweroff"]
+            probe.assert_not_called()
+            sequence.assert_not_called()
+        self.assertFalse(status["available"])
+        self.assertTrue(status["restart_behavior_observed"])
+        self.assertEqual(status["restart_behavior"], "automatic_on_mains")
+        self.assertEqual(status["can_configure_by_action"], {"shutdown": False, "hibernate": True})
+        preview = status["action_preview"]
+        self.assertEqual(preview["action"], "hibernate")
+        self.assertFalse(preview["blocked"])
+        self.assertIsNone(preview["reason"])
+        self.assertNotIn("windows", [entry["key"] for entry in preview["blockers"]])
+        self.assertEqual(self.monitor.engine.policy, DEFAULT_POLICY)
+        self.monitor._process_sample(self.sample(True, low_battery=True, raw_flags={"status_hex": "C9"}))
+        preview = self.monitor.snapshot()["ups_poweroff"]["action_preview"]
+        self.assertTrue(preview["blocked"])
+        self.assertIn("batería crítica", preview["reason"])
+        self.assertEqual([entry["key"] for entry in preview["blockers"] if entry["blocked"]], ["controlled_shutdown"])
+        self.usb.submit_shutdown.assert_not_called()
+        self.action.assert_not_called()
+
+    def test_moved_usb_is_explained_for_both_actions_and_never_inherits_restart_evidence(self):
+        self.monitor.adapter.device_identity = {**self.device, "path": self.device["path"] + "-moved"}
+        for action in ("shutdown", "hibernate"):
+            with self.subTest(action=action):
+                status = self.monitor.ups_power_status(action)
+                self.assertFalse(status["available"])
+                self.assertEqual(status["can_configure_by_action"], {"shutdown": False, "hibernate": False})
+                self.assertIn("puerto USB", status["reason"])
+                self.assertIn("puerto USB", status["action_preview"]["reason"])
+                self.assertNotIn("restart_behavior_observed", status)
+                with self.assertRaisesRegex(ValueError, "puerto USB"):
+                    self.monitor.set_policy({**self.policy, "action": action})
+        self.usb.submit_shutdown.assert_not_called()
+        self.action.assert_not_called()
+
     def _queue_expired_countdown(self):
         for _ in range(5):
             self.advance()

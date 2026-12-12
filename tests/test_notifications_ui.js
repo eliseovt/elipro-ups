@@ -4289,6 +4289,9 @@ test("switching action to hibernate unlocks UPS poweroff immediately using can_c
 
   ui.get("policy-ups-poweroff").checked = true;
   ui.get("policy-form").emit("input");
+  assert.equal(ui.get("ups-power-availability").textContent, "Configurable");
+  assert.doesNotMatch(ui.get("ups-power-capability").textContent, /Solo se validó/);
+  assert.match(ui.get("protection-preview-ups-detail").textContent, /al guardar/);
   const pending = ui.get("policy-form").emit("submit");
   const call = ui.calls.at(-1);
   assert.equal(call.url, "/api/policy");
@@ -4304,4 +4307,55 @@ test("switching action to hibernate unlocks UPS poweroff immediately using can_c
   await pending;
   assert.equal(ui.get("policy-ups-poweroff").checked, true);
   assert.equal(ui.get("policy-ups-poweroff").disabled, false);
+  assert.equal(ui.get("ups-power-availability").textContent, "Disponible ahora");
+});
+
+test("the draft uses its own UPS checks across polling, device changes and switching back", async () => {
+  const { ui, data } = await currentUi();
+  data.policy = { ...data.policy, action: "shutdown", ups_poweroff: false };
+  const unsupported = "Esta acción de Windows no tiene validación física.";
+  const healthy = ["connection", "operation", "controlled_shutdown"].map((key) => ({ key, blocked: false }));
+  data.ups_poweroff = {
+    state: "blocked", reason: unsupported, can_configure: false, available: false,
+    can_configure_by_action: { shutdown: false, hibernate: true },
+    restart_behavior: "automatic_on_mains", restart_behavior_observed: true,
+    blockers: [{ key: "connection", blocked: true, reason: unsupported }],
+    action_preview: { action: "hibernate", blocked: false, reason: null, blockers: healthy },
+  };
+  await pushStatus(ui, data);
+  assert.equal(ui.get("ups-power-capability").textContent, unsupported);
+  ui.get("policy-action").value = "hibernate";
+  ui.get("policy-action").emit("change");
+  ui.get("policy-ups-poweroff").checked = true;
+  ui.get("policy-form").emit("input");
+  await pushStatus(ui, data);
+  assert.equal(ui.get("ups-power-availability").textContent, "Configurable");
+  assert.match(ui.get("ups-power-restart-summary").textContent, /Retorno automático/);
+  assert.ok(!textOf(ui.get("ups-power-checks")).includes(unsupported));
+  assert.deepEqual(ui.get("ups-power-checks").children.map((row) => row.dataset.state),
+    ["passed", "unknown", "passed", "passed"]);
+  assert.equal(ui.get("ups-power-state").hidden, true);
+  assert.match(ui.get("protection-preview-ups-detail").textContent, /al guardar/);
+  const alarm = "El UPS reporta batería crítica.";
+  data.ups_poweroff.action_preview = { action: "hibernate", blocked: true, reason: alarm,
+    blockers: healthy.map((item) => item.key === "controlled_shutdown" ? { ...item, blocked: true, reason: alarm } : item) };
+  await pushStatus(ui, data);
+  assert.equal(ui.get("ups-power-capability").textContent, alarm);
+  assert.equal(ui.get("ups-power-checks").children[3].dataset.state, "blocked");
+  assert.match(ui.get("protection-preview-ups-detail").textContent, /bloqueado/);
+  const moved = "Vuelve al puerto USB validado.";
+  data.ups_poweroff = { ...data.ups_poweroff, reason: moved, restart_behavior_observed: false,
+    can_configure_by_action: { shutdown: false, hibernate: false },
+    action_preview: { action: "hibernate", blocked: true, reason: moved,
+      blockers: [{ key: "connection", blocked: true, reason: moved }] } };
+  await pushStatus(ui, data);
+  assert.equal(ui.get("ups-power-capability").textContent, moved);
+  assert.doesNotMatch(ui.get("ups-power-restart-summary").textContent, /automático/);
+  ui.get("policy-ups-poweroff").checked = false;
+  ui.get("policy-form").emit("input");
+  assert.equal(ui.get("policy-ups-poweroff").disabled, true);
+  ui.get("policy-action").value = "shutdown";
+  ui.get("policy-action").emit("change");
+  assert.equal(ui.get("ups-power-capability").textContent, moved);
+  assert.equal(ui.calls.some((call) => call.options.method === "POST"), false);
 });

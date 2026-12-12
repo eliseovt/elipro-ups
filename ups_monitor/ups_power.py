@@ -643,18 +643,22 @@ class UpsPowerCoordinator:
     def _profile(self, device=None, action="shutdown"):
         reasons = []
         fingerprint_mismatch = False
+        matched_device = False
         for profile_id in self._profiles:
             try:
                 profile = validated_control_profile(profile_id, self._profiles)
-                delay, reserve = _profile_evidence(profile, action)
                 if device is not None and not profile_matches_device(profile, device):
                     if _device_hardware_matches(profile, device):
                         fingerprint_mismatch = True
                     continue
+                # A changed USB path affects both actions, including an action
+                # for which this profile has no Windows validation.
+                matched_device = True
+                delay, reserve = _profile_evidence(profile, action)
                 return profile, delay, reserve
             except UpsPowerBlocked as exc:
                 reasons.append(str(exc))
-        if fingerprint_mismatch:
+        if fingerprint_mismatch and not matched_device:
             raise UpsPowerBlocked(
                 "La huella USB de esta unidad no coincide con el perfil validado (cambiar el UPS de puerto USB modifica su huella). "
                 "Vuelve al puerto USB validado o actualiza el perfil de control.")

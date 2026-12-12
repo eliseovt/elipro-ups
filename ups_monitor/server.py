@@ -37,7 +37,7 @@ from .windows_power_readiness import windows_power_readiness
 from .reports import csv_cell
 from .guardian import request_parent_stop
 from .runtime import default_data_dir, resource_root
-from .ups_power import UpsPowerCoordinator, UpsPowerBlocked, _diagnostic_value
+from .ups_power import UpsPowerCoordinator, UpsPowerBlocked, _diagnostic_value, operational_sample_admission
 from .ups_cancel_test import UpsCancellationTest
 from .ups_battery_test import UpsBatteryTest
 from .ups_reserve import UpsReserveTracker
@@ -755,6 +755,27 @@ class Monitor:
             result.update(reason_code=first["key"], reason=first.get("reason") or first["label"])
         result["available"] = available
 
+    def _ups_action_preview(self, action, capability, global_checks):
+        """Project the unsaved action from current telemetry without probing Windows
+        or changing the active policy's reserve and sequence trackers.
+        """
+        checks = [check for check in global_checks if check["key"] != "unit_profile"]
+        if capability.get("available") is not True:
+            checks.append({"key": "unit_profile", "passed": False,
+                           "reason": capability.get("reason") or "No se pudo verificar el perfil de esta acción."})
+        limits = capability.get("operational_limits")
+        if limits is not None:
+            checks.extend(operational_sample_admission(self.sample, limits)["checks"])
+        assessment = {"checks": checks, "available": True}
+        self._ups_blockers(assessment)
+        # Only the saved action has a Windows readiness check and live admission.
+        # Never label the other action ready just because it can be configured.
+        verified = {"connection", "operation"}
+        if limits is not None:
+            verified.add("controlled_shutdown")
+        return {"action": action, "blocked": not assessment["available"], "reason": assessment.get("reason"),
+                "blockers": [group for group in assessment["blockers"] if group["blocked"] or group["key"] in verified]}
+
     def ups_power_status(self, action=None, *, policy=None, refresh_windows=False):
         explicit_policy = policy is not None
         policy = self.engine.policy if policy is None else policy
@@ -794,20 +815,26 @@ class Monitor:
                               and not self._power_gate.is_set() and not self.physical_test_pending()
                               and operation.get("state") in ("idle", "cancelled", "completed"))
         result["can_configure"] = result["available"] is True and base_can_configure
-        can_configure_by_action = {}
-        for candidate in ("shutdown", "hibernate"):
-            if candidate == action:
-                can_configure_by_action[candidate] = result["can_configure"]
-            elif not base_can_configure:
-                can_configure_by_action[candidate] = False
-            else:
-                try:
-                    other = self.ups_power.capabilities(device=device, action=candidate,
+        alternative = "hibernate" if action == "shutdown" else "shutdown"
+        other = {}
+        if native and device is not None:
+            try:
+                candidate = self.ups_power.capabilities(device=device, action=alternative,
                                                         delay_seconds=policy["ups_poweroff_delay_seconds"])
-                    can_configure_by_action[candidate] = isinstance(other, dict) and other.get("available") is True
-                except Exception:
-                    can_configure_by_action[candidate] = False
-        result["can_configure_by_action"] = can_configure_by_action
+                if isinstance(candidate, dict):
+                    other = candidate
+            except Exception:
+                other = {"reason": "No se pudo verificar el perfil de esta acción."}
+        result["can_configure_by_action"] = {
+            action: result["can_configure"], alternative: base_can_configure and other.get("available") is True}
+        # Restart evidence belongs to the identified unit, even when the saved
+        # Windows action has no validated power-off sequence of its own.
+        if not result.get("restart_behavior") and other.get("validation") == "validated":
+            for field in ("restart_behavior", "restart_behavior_verified", "restart_behavior_observed",
+                          "automatic_restart_accepted", "manual_restart"):
+                if field in other:
+                    result[field] = other[field]
+            result["manual_restart_verified"] = other.get("manual_restart") is True
         if operation.get("state") in ("review_required", "arming", "submitted", "armed", "uncertain", "cancelling", "cancel_submitted"):
             result.update(available=False, reason_code="previous_operation_pending", reason=operation.get("reason", "La operación anterior del UPS requiere revisión."))
         if self.physical_test_pending():
@@ -854,8 +881,9 @@ class Monitor:
             ("previous_operation_clear", "Operación anterior resuelta", operation.get("state") not in (
                 "review_required", "arming", "submitted", "armed", "uncertain", "cancelling", "cancel_submitted"), "ninguna orden pendiente"),
         ]
-        result["checks"] = [{"key": key, "label": label, "passed": passed, "value": passed, "expected": expected}
-                            for key, label, passed, expected in global_checks] + result.get("checks", [])
+        common_checks = [{"key": key, "label": label, "passed": passed, "value": passed, "expected": expected}
+                         for key, label, passed, expected in global_checks]
+        result["checks"] = common_checks + result.get("checks", [])
         explanations = {
             "native_source": "El control del UPS requiere la conexión USB directa.",
             "device_identified": "No se pudo identificar la unidad USB conectada.",
@@ -870,6 +898,7 @@ class Monitor:
         for check in result["checks"]:
             if check["key"] in explanations and not check["passed"]:
                 check["reason"] = explanations[check["key"]]
+        result["action_preview"] = self._ups_action_preview(alternative, other, common_checks)
         readiness = self._windows_action_readiness(action, refresh=refresh_windows)
         result["checks"].append({"key": "windows_ready", "category": "windows", "label": "Windows preparado para actuar",
             "passed": readiness["available"], "value": readiness["available"], "expected": "hibernación y permiso disponibles",
@@ -889,7 +918,7 @@ class Monitor:
         restart_observation = self.ups_battery_test.compatibility(device)
         if restart_observation is not None:
             result.update(restart_observation)
-            if raw_validation == "profile_unvalidated":
+            if raw_validation == "profile_unvalidated" and not result.get("reason"):
                 result["reason"] = "El retorno automático de las salidas al volver la electricidad está aceptado. Falta completar el perfil de control y la reserva para el corte automático."
         self._ups_blockers(result)
         if not result["available"] and result["state"] == "idle":
