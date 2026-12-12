@@ -103,6 +103,11 @@ class PackagedRuntimeTests(unittest.TestCase):
                 with contextlib.redirect_stdout(io.StringIO()):
                     self.assertEqual(entrypoint.main(["smoke-test"]), 1)
 
+    def test_smoke_rejects_a_bundle_that_cannot_initialize_agent_tls(self):
+        with patch("ups_monitor.session_agent.build_opener", side_effect=FileNotFoundError("OpenSSL")):
+            with self.assertRaisesRegex(FileNotFoundError, "OpenSSL"):
+                entrypoint.smoke_report()
+
     def test_dispatch_keeps_roles_separate(self):
         with patch("ups_monitor.server.main") as monitor, patch("ups_monitor.guardian.main") as supervisor:
             self.assertEqual(entrypoint.main(["monitor", "--dry-run"]), 0)

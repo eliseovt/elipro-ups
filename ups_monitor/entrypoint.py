@@ -16,6 +16,10 @@ from .runtime import child_command, default_data_dir, is_frozen, resource_root
 
 
 def smoke_report():
+    # Construct the agent's HTTP/TLS stack in the frozen runtime without
+    # connecting to a service. A missing OpenSSL runtime must fail the build.
+    from .session_agent import LocalClient
+    LocalClient()
     root = resource_root()
     required = ("index.html", "app.js", "style.css")
     resources = {name: (root / "static" / name).is_file() for name in required}
