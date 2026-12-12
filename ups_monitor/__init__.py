@@ -1,3 +1,3 @@
 """Local UPS monitoring components."""
 
-__version__ = "0.9.30"
+__version__ = "0.9.31"

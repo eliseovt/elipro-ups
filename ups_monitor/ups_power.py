@@ -20,6 +20,8 @@ import time
 from datetime import datetime, timezone
 import uuid
 
+from .core import _timestamp
+
 
 NT2402PRO_CANDIDATE_PROFILE = {
     "profile_id": "nt2402pro-qs-t-rev3", "model": "NT-2402PRO", "protocol": "T",
@@ -500,6 +502,20 @@ def validate_production_start_preflight(profile, operation, sample, *, now_monot
     return True
 
 
+def _validate_countdown_evidence(profile, operating, evidence, current):
+    times = [evidence.get(key) for key in ("battery_started_monotonic", "last_sample_monotonic")]
+    countdown = evidence.get("countdown_seconds")
+    if (evidence.get("kind") != "battery_countdown" or type(evidence.get("version")) is not int
+            or evidence["version"] != 2
+            or evidence.get("profile_id") != profile["profile_id"]
+            or evidence.get("device_fingerprint") != profile["device_fingerprint"]
+            or any(type(value) not in (int, float) or not math.isfinite(value) or value < 0 for value in [current, *times])
+            or not times[0] <= times[1] <= current or current - times[1] > 15
+            or type(countdown) is not int or not 10 <= countdown <= operating["max_countdown_seconds"]
+            or current - times[0] < countdown):
+        raise UpsPowerBlocked("Falta una cuenta atrás cumplida con lecturas USB recientes vinculadas a esta unidad.")
+
+
 def validate_observed_sequence_preflight(profile, action, sample, evidence, *, now_monotonic=None):
     """Validate continuity and operational status; never infer battery runtime."""
     delay, reserve = _profile_evidence(profile, action)
@@ -513,17 +529,7 @@ def validate_observed_sequence_preflight(profile, action, sample, evidence, *, n
         # Production operates from the current battery countdown, including
         # service startup or USB reconnection while mains is still absent.
         # Historical trial readings remain traceability, never runtime gates.
-        times = [evidence.get(key) for key in ("battery_started_monotonic", "last_sample_monotonic")]
-        countdown = evidence.get("countdown_seconds")
-        if (evidence.get("kind") != "battery_countdown" or type(evidence.get("version")) is not int
-                or evidence["version"] != 2
-                or evidence.get("profile_id") != profile["profile_id"]
-                or evidence.get("device_fingerprint") != profile["device_fingerprint"]
-                or any(type(value) not in (int, float) or not math.isfinite(value) or value < 0 for value in [current, *times])
-                or not times[0] <= times[1] <= current or current - times[1] > 15
-                or type(countdown) is not int or not 10 <= countdown <= operating["max_countdown_seconds"]
-                or current - times[0] < countdown):
-            raise UpsPowerBlocked("Falta una cuenta atrás cumplida con lecturas USB recientes vinculadas a esta unidad.")
+        _validate_countdown_evidence(profile, operating, evidence, current)
         admission = operational_sample_admission(sample, limits, expected_battery=True)
         if not admission["available"]:
             raise UpsPowerBlocked(admission["reason"])
@@ -630,6 +636,8 @@ class UpsPowerCoordinator:
         self._journal_error = None
         self._orphaned = False
         self._started_at = None
+        self._loaded_at = self._clock()
+        self._recovery_reading = None
         self._interrupted = threading.Event()
         self._interruption_count = 0
         self._last_cancel_observation = None
@@ -745,12 +753,84 @@ class UpsPowerCoordinator:
             if (not self._operation or self._operation["operation_id"] != operation_id
                     or not self.can_review(device=device, sample=sample)):
                 raise UpsPowerBlocked("La revisión requiere la operación completa del proceso actual, plazo cumplido y salida activa con CA.")
-            self._save(state="completed", confirmation="unconfirmed", physical_confirmation=False,
-                       review_source="user", reviewed_at=_stamp())
-            self._orphaned = False
-            self._interrupted.clear()
-            self._last_cancel_observation = None
-            return self.status()
+            return self._finish_review("user")
+
+    def _finish_review(self, source, **details):
+        self._save(state="completed", confirmation="unconfirmed", physical_confirmation=False,
+                   review_source=source, reviewed_at=_stamp(), **details)
+        self._orphaned = False
+        self._interrupted.clear()
+        self._last_cancel_observation = None
+        self._recovery_reading = None
+        return self.status()
+
+    def _recovery_submission(self, device, sample):
+        """Only a completely submitted, interrupted hibernation can be retired."""
+        op = self._operation
+        if (self._journal_error or not self._orphaned or not op or op["state"] != "uncertain"
+                or op.get("interrupted") is not True or op.get("submission_complete") is not True
+                or op.get("action") != "hibernate" or op.get("reserve_mode") != "observed_sequence"
+                or op.get("reserve_seconds") is not None or "cancel_attempted" in op
+                or op.get("windows_callback_failed") or type(op.get("owner_pid")) is not int or op["owner_pid"] <= 0
+                or not isinstance(device, dict) or device.get("protocol") != "T"):
+            return None
+        profile, _, _ = self._profile(device, "hibernate")
+        limits = _operational_limits(profile, "hibernate")
+        if (profile["profile_id"] != op["profile_id"] or profile["device_fingerprint"] != op["device_fingerprint"]
+                or _restart_behavior(profile) != "automatic_on_mains"
+                or _operation_restart_behavior(op) != "automatic_on_mains" or limits is None
+                or not operational_sample_admission(sample, limits, expected_battery=False)["available"]):
+            return None
+        configured_delay_seconds(profile, "hibernate", op["delay_seconds"])
+        # Compare old monotonic timestamps only within the original transaction.
+        _validate_countdown_evidence(profile, _operation_configuration(profile, "hibernate"),
+                                     op["sequence_evidence"], op["started_monotonic"])
+        submitted = _timestamp(op["submitted_at"])
+        if not 0 <= (submitted - _timestamp(op["created_at"])).total_seconds() <= 15:
+            return None
+        return submitted
+
+    def recover_after_hibernation(self, *, device, sample, history):
+        """Close the elapsed timer as metadata only, never adopting the old transport."""
+        with self._lock:
+            previous = self._recovery_reading
+            self._recovery_reading = None
+            generation = self._interruption_count
+            try:
+                submitted = self._recovery_submission(device, sample)
+                if submitted is None:
+                    return None
+                observed = _timestamp(sample["timestamp"])
+                window = self._operation["delay_seconds"] + 30
+                if observed > datetime.now(timezone.utc) or (observed - submitted).total_seconds() < window:
+                    return None
+                resume = history.poll(submitted)
+                if resume is None:
+                    return None
+                sleep, wake = resume
+                if not (0 <= (sleep - submitted).total_seconds() <= 30 and sleep < wake < observed):
+                    return None
+                current = self._clock()
+                # A restarted service cannot reuse the previous process's monotonic
+                # origin. Count only the recorded sleep and this process's uptime.
+                elapsed = (current - self._started_at if self._started_at is not None else
+                           (wake - sleep).total_seconds() + current - self._loaded_at)
+                if not math.isfinite(elapsed) or elapsed < window:
+                    return None
+            except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+                return None
+            if (previous is None or previous[0] != generation or not 0 < (observed - previous[1]).total_seconds() <= 15
+                    or not 0 <= current - previous[2] <= 15):
+                self._recovery_reading = (generation, observed, current)
+                return None
+            if current - previous[2] < 1:
+                self._recovery_reading = previous
+                return None
+            if generation != self._interruption_count:
+                return None
+            return self._finish_review("automatic_after_hibernation", sleep_at=sleep.isoformat(),
+                                       resumed_at=wake.isoformat(), mains_observed_at=sample["timestamp"],
+                                       reason="Plazo vencido tras hibernar y suministro de red restablecido.")
 
     def _save(self, **updates):
         if self._journal is None:

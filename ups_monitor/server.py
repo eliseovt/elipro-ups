@@ -33,6 +33,7 @@ from .instance_guard import MonitorInstanceGuard, InstanceGuardError
 from .health import MonitorHealth
 from .persistence import ResilientStore, HistoryUnavailable
 from .windows_notifications import WindowsNotifier
+from .windows_hibernation import HibernationHistory
 from .windows_power_readiness import windows_power_readiness
 from .reports import csv_cell
 from .guardian import request_parent_stop
@@ -164,6 +165,7 @@ class Monitor:
             raise ValueError("allow_ups_poweroff debe ser booleano")
         self.allow_ups_poweroff = allow_ups_poweroff and not self.dry_run
         self.ups_power = ups_power if ups_power is not None else UpsPowerCoordinator(ups_journal_path)
+        self._hibernation_history = HibernationHistory()
         self.ups_cancel_test = ups_cancel_test if ups_cancel_test is not None else UpsCancellationTest(ups_cancel_test_journal)
         self.ups_battery_test = ups_battery_test if ups_battery_test is not None else UpsBatteryTest(ups_battery_test_journal)
         self._cancel_test_io = threading.Event()
@@ -931,6 +933,28 @@ class Monitor:
         except Exception as exc:
             self._ups_error = "No se pudo confirmar el estado del corte del UPS: " + str(exc)[:200]
 
+    def _recover_ups_timer(self, sample, generation):
+        if (not self.allow_ups_poweroff or self.power_actions_blocked or self.stop_event.is_set()
+                or self._health_fault.is_set() or self._power_gate.is_set() or self.physical_test_pending()
+                or getattr(self.adapter, "bridge_required", True) is not False
+                or not self._read_generation_current(generation)
+                or self._processing_sequence is not None and not self.telemetry.is_latest(self._processing_sequence)):
+            return
+        try:
+            recovered = self.ups_power.recover_after_hibernation(
+                device=getattr(self.adapter, "device_identity", None), sample=sample, history=self._hibernation_history)
+        except Exception as exc:
+            self._ups_error = "No se pudo registrar la recuperación tras hibernar: " + str(exc)[:200]
+            return
+        if recovered is not None:
+            self._ups_error = None
+            self._windows_request = None
+            self._record_event("ups_poweroff_reviewed",
+                               "El equipo volvió de la hibernación con alimentación de red. "
+                               "El plazo anterior venció y el UPS queda preparado para el próximo corte.",
+                               {"operation_id": recovered["operation_id"], "review_source": recovered["review_source"],
+                                "physical_confirmation": False, "resumed_at": recovered["resumed_at"]})
+
     def complete_ups_review(self, data):
         with self.settings_lock, self.lock:
             if self.stop_event.is_set() or self._power_gate.is_set():
@@ -1448,6 +1472,7 @@ class Monitor:
             self._observe_ups(sample)
             self._observe_cancel_test(sample)
             self._observe_battery_test(sample)
+            self._recover_ups_timer(sample, power_generation)
             own_shutdown = (sample.get("raw_status") == "Shutdown mode" and
                             self._windows_request in ("pending", "requested") and
                             self.ups_power_status()["operation"].get("state") in ("submitted", "armed", "uncertain"))

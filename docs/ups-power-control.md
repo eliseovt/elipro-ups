@@ -54,7 +54,7 @@ Cambiar la configuración a quince segundos o elegir otro retardo no cambia esos
 
 El identificador `reserve_mode: observed_sequence` se conserva para este perfil, sin `reserve_seconds` ni un supuesto tiempo de recarga. El tracker genera evidencia `kind: battery_countdown`, `version: 2`, vinculada a la unidad y a la cuenta efectiva. El trabajador exige que esa cuenta haya transcurrido, que la última observación tenga como máximo 15 segundos y que su lectura QS inmediata siga siendo válida. No usa carga máxima, tensión mínima ni una edad desde la última CA para admitir la orden.
 
-Al iniciar en batería o recuperar USB tras un hueco, las nuevas lecturas válidas permiten comenzar una cuenta completa aunque no haya vuelto la electricidad. Un cambio de unidad o datos inválidos descarta la continuidad anterior. Una falla temporal o una prueba reportada bloquean mientras están presentes; una lectura posterior válida no exige volver a CA. La cuenta nunca concede autonomía medida. Una operación ya enviada, incierta o interrumpida continúa requiriendo revisión y no se reenvía automáticamente. Si no se admite el control del UPS, se conserva la protección de Windows y se publica el motivo con sus mediciones, comprobaciones, tiempos y fecha.
+Al iniciar en batería o recuperar USB tras un hueco, las nuevas lecturas válidas permiten comenzar una cuenta completa aunque no haya vuelto la electricidad. Un cambio de unidad o datos inválidos descarta la continuidad anterior. Una falla temporal o una prueba reportada bloquean mientras están presentes; una lectura posterior válida no exige volver a CA. La cuenta nunca concede autonomía medida. Una operación anterior bloquea nuevas órdenes hasta que se complete la revisión manual o la recuperación tras hibernar. Si no se admite el control del UPS, se conserva la protección de Windows y se publica el motivo con sus mediciones, comprobaciones, tiempos y fecha.
 
 El retardo operativo debe superar el mayor tiempo de hibernación observado en al menos 45 segundos: con el máximo informado de 15 segundos, el mínimo configurable es un minuto. Es un margen operativo elegido, no una medición nueva de autonomía ni una garantía ante bloqueos de Windows.
 
@@ -130,6 +130,12 @@ Tras registrar durablemente la operación, se envía una única orden de corte y
 El usuario observa el indicador de alimentación del router para comprobar el corte después de la hibernación. Tras restaurar la entrada, registra si las salidas vuelven automáticamente o si permanecen apagadas y requieren el botón. El retorno automático es aceptado y se conserva como resultado observado. Nunca se deduce retorno automático solo de un intervalo corto ni se deduce finalización de Windows de una notificación de suspensión.
 
 El registro de observación solo guarda metadatos. Los resultados no añaden perfiles automáticamente: el perfil acotado de esta entrega se incorporó por revisión explícita y autorización del usuario. Guardar una observación no activa `policy.ups_poweroff` ni cambia la protección de Windows. La recuperación de lectura, la suspensión, la reanudación y los reinicios no reproducen órdenes.
+
+## Recuperación tras hibernar desde 0.9.31
+
+Elipro puede cerrar el temporizador de una orden de hibernación interrumpida, incluso si el servicio se reinició. Exige un envío completo, una cuenta atrás válida, la misma unidad con retorno automático verificado y ningún intento de cancelación. El registro de Windows debe acreditar que la hibernación empezó en los 30 segundos posteriores al envío y que se recuperó la sesión.
+
+Tras el retardo original más 30 segundos, dos lecturas USB recientes deben confirmar alimentación de red, salida activa y ausencia de fallas, batería crítica, pruebas u órdenes pendientes. Si falta evidencia, se mantiene la revisión. Elipro conserva el identificador original y registra `automatic_after_hibernation` con `physical_confirmation=false`. Este cierre solo actualiza el registro. El siguiente corte de red inicia una cuenta nueva.
 
 ## Hibernación y reanudación: evidencia del 18 de octubre de 2026
 
