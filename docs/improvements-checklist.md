@@ -18,17 +18,17 @@ Para confirmar desde otro chat de este proyecto:
 
 | ID | Severidad | Mejora | Estado | Commit | Confirmación |
 | --- | --- | --- | --- | --- | --- |
-| IMP-01 | Crítica | Serializar control USB de apagado/cancelación del UPS frente al sondeo en segundo plano | Implementado | `8dafd57` | [ ] Pendiente |
-| IMP-02 | Alta | Continuidad breve y cancelación validada en la cuenta atrás del panel web (paridad con v0.9.25) | Implementado | `9c4d658` | [ ] Pendiente |
-| IMP-03 | Alta | Evitar falso `monitor_error` (`progress_stalled`) al reanudar lecturas tras backoff ≥16 s | Implementado | `d78939c` | [ ] Pendiente |
-| IMP-04 | Alta | Ampliar lista verificada de navegadores instalados para colisiones efímeras en UDP 51222 | Implementado | `ac912f6` | [ ] Pendiente |
-| IMP-05 | Alta | Cerrar `SessionAgent` limpiamente al salir desde el panel web y limpiar token CSRF obsoleto | Implementado | `1164000` | [ ] Pendiente |
-| IMP-06 | Alta | Evitar que `PolicyEngine` quede atascado en `unknown` tras `_fired` y suspensión/corte USB en batería | Implementado | `5cd4ced` | [ ] Pendiente |
-| IMP-07 | Media | Alinear primer reintento de `NativeHidAdapter` con el cooldown USB de 5 s en `hid_windows` | Implementado | `699c340` | [ ] Pendiente |
-| IMP-08 | Media | Degradar `battery_low_percentage` retenido sin confirmación activa en `SessionBroker` | Implementado | `bb8e1b9` | [ ] Pendiente |
-| IMP-09 | Media | Espera acotada en `ResilientStore._set_settings()` para evitar falsos HTTP 503 al guardar | Implementado | `875cde4` | [ ] Pendiente |
-| IMP-10 | Media | Usar `HTTPSConnection` en webhooks HTTPS para emitir cabecera `Host` conforme a RFC 9110 | Implementado | `a770e7e` | [ ] Pendiente |
-| IMP-11 | Media | Corregir estado de retorno automático, guardado en un paso y aviso por cambio de puerto USB en Protección | Implementado | `caf4fbd` | [ ] Pendiente |
+| IMP-01 | Crítica | Serializar control USB de apagado/cancelación del UPS frente al sondeo en segundo plano | Implementado | `8dafd57` | [x] Verificado con `65e4128` |
+| IMP-02 | Alta | Continuidad breve y cancelación validada en la cuenta atrás del panel web (paridad con v0.9.25) | Implementado | `9c4d658` | [x] Verificado |
+| IMP-03 | Alta | Evitar falso `monitor_error` (`progress_stalled`) al reanudar lecturas tras backoff ≥16 s | Implementado | `d78939c` | [x] Verificado con `0dacd2e` |
+| IMP-04 | Alta | Ampliar lista verificada de navegadores instalados para colisiones efímeras en UDP 51222 | Implementado | `ac912f6` | [x] Verificado con `6165d56` |
+| IMP-05 | Alta | Cerrar `SessionAgent` limpiamente al salir desde el panel web y limpiar token CSRF obsoleto | Implementado | `1164000` | [x] Verificado con `8166f53` |
+| IMP-06 | Alta | Evitar que `PolicyEngine` quede atascado en `unknown` tras `_fired` y suspensión/corte USB en batería | Implementado | `5cd4ced` | [x] Verificado |
+| IMP-07 | Media | Alinear primer reintento de `NativeHidAdapter` con el cooldown USB de 5 s en `hid_windows` | Implementado | `699c340` | [x] Verificado |
+| IMP-08 | Media | Degradar `battery_low_percentage` retenido sin confirmación activa en `SessionBroker` | Implementado | `bb8e1b9` | [x] Verificado con `c541e88` |
+| IMP-09 | Media | Espera acotada en `ResilientStore._set_settings()` para evitar falsos HTTP 503 al guardar | Implementado | `875cde4` | [x] Verificado |
+| IMP-10 | Media | Usar `HTTPSConnection` en webhooks HTTPS para emitir cabecera `Host` conforme a RFC 9110 | Implementado | `a770e7e` | [x] Verificado |
+| IMP-11 | Media | Corregir estado de retorno automático, guardado en un paso y aviso por cambio de puerto USB en Protección | Implementado | `caf4fbd` | [x] Verificado con `a0cdcd1` |
 
 ---
 
@@ -42,10 +42,10 @@ Para confirmar desde otro chat de este proyecto:
   - `Monitor._act()` pausa el sondeo (`_cancel_test_io`) y adquiere `_read_lock` con tiempo acotado antes de `ups_power.arm()`, liberándolos en `finally` y despertando el sondeo al terminar.
   - Si `_read_lock` no puede adquirirse a tiempo, el corte del UPS se bloquea explícitamente (`ups_poweroff_blocked`) pero **la acción de Windows se ejecuta sin retrasarse**.
   - `_cancel_own_ups_after_windows_failure()` mantiene `_cancel_test_io` y `_read_lock` cubriendo tanto `adapter.read()` como `ups_power.cancel()`.
-- **Estado:** Implementado (pendiente de confirmación)
+- **Estado:** Implementado y verificado
 - **Commit:** `8dafd57`
 - **Confirmación:**
-  - [ ] Confirmado tras auditoría del commit
+  - [x] Confirmado tras auditoría del commit
 
 ---
 
@@ -57,10 +57,10 @@ Para confirmar desde otro chat de este proyecto:
   - Se conserva intacta la vigencia de 3 s en `PolicyEngine.status()` y el contrato de `_countdown_actionable()`.
   - `Monitor.snapshot()` conserva `countdown_id` (con `valid_for_ms=0` y `cancelable=False`) cuando la cuenta real sigue viva y cancelable en el motor (`_countdown_cancellable_on_request`), pero lo mantiene en `None` ante simulación, suspensión, fallo de salud, desconexión o datos vencidos (>15 s).
   - `static/app.js` incorpora margen local acotado de 4 s (`COUNTDOWN_REFRESH_GRACE_MS = 4000`, equivalente a `WindowsNotifier`), sin renovar la vigencia desde snapshots caducados, manteniendo visible y habilitado «Cancelar protección» para el mismo episodio previamente confirmado y deshabilitándolo al agotar el margen, llegar a cero o perder conexión con el servicio.
-- **Estado:** Implementado (pendiente de confirmación)
+- **Estado:** Implementado y verificado
 - **Commit:** `9c4d658`
 - **Confirmación:**
-  - [ ] Confirmado tras auditoría del commit
+  - [x] Confirmado tras auditoría del commit
 
 ---
 
@@ -72,10 +72,10 @@ Para confirmar desde otro chat de este proyecto:
   - `MonitorHealth.read_in_progress()` informa de forma thread-safe si hay una lectura activa.
   - `_next_poll_at` solo se limpia después de `begin_read()`, eliminando huecos entre espera de backoff y lectura en curso.
   - `_health_problem()` no dispara `progress_stalled` mientras una lectura reciente está en curso ni durante `_cancel_test_io`, manteniendo intacta la detección de lecturas colgadas (`read_stalled(15)`) y bucles detenidos.
-- **Estado:** Implementado (pendiente de confirmación)
+- **Estado:** Implementado y verificado
 - **Commit:** `d78939c`
 - **Confirmación:**
-  - [ ] Confirmado tras auditoría del commit
+  - [x] Confirmado tras auditoría del commit
 
 ---
 
@@ -86,10 +86,10 @@ Para confirmar desde otro chat de este proyecto:
 - **Criterios de aceptación:**
   - Se admiten únicamente rutas exactas de instalación del sistema bajo `ProgramW6432`/`ProgramFiles`/`ProgramFiles(x86)` para Chrome, Microsoft Edge (`msedge.exe`), Mozilla Firefox (`firefox.exe`) y Brave (`brave.exe`).
   - Se conservan intactas todas las garantías fail-closed: handles vivos, segunda tabla UDP, inventario completo sin `OEM_PROCESS_NAMES` (incluidos `java.exe`/`javaw.exe`), rechazo de rutas fuera de `Program Files` y prioridad absoluta de respuestas positivas `monitorOK`.
-- **Estado:** Implementado (pendiente de confirmación)
+- **Estado:** Implementado y verificado
 - **Commit:** `ac912f6`
 - **Confirmación:**
-  - [ ] Confirmado tras auditoría del commit
+  - [x] Confirmado tras auditoría del commit
 
 ---
 
@@ -103,10 +103,10 @@ Para confirmar desde otro chat de este proyecto:
   - Al solicitar salida del usuario (`/api/service/stop`), `SessionBroker` marca `exit_requested=True`, da una ventana breve acotada (≤1.5 s) para que los agentes activos reciban `{running: false, exit_requested: true}` sin retrasar la detención de protección/USB ni la respuesta HTTP, y `Agent.step()` detiene el agente limpiamente sin aviso de fallo.
   - Una caída real o detención inesperada del servicio (sin `exit_requested`) conserva el aviso de pérdida del servicio.
   - `Agent.run()` limpia `self.client.token = None` al perder conexión, y `LocalClient` invalida y refresca el token una sola vez ante un 403 por token caducado en operaciones de bandeja.
-- **Estado:** Implementado (pendiente de confirmación)
+- **Estado:** Implementado y verificado
 - **Commit:** `1164000`
 - **Confirmación:**
-  - [ ] Confirmado tras auditoría del commit
+  - [x] Confirmado tras auditoría del commit
 
 ---
 
@@ -118,10 +118,10 @@ Para confirmar desde otro chat de este proyecto:
   - `PolicyEngine` recuerda el estado terminal de la actuación (`_fired_state`, `_fired_reason`) mientras `_fired` siga activo.
   - Al volver lecturas válidas en batería, restaura `_state` y `_reason` sin re-ejecutar `action_callback` ni emitir eventos duplicados.
   - Al volver la red eléctrica (`on_battery=False`) o cambiar la política, limpia `_fired`, `_fired_state` y `_fired_reason` con normalidad.
-- **Estado:** Implementado (pendiente de confirmación)
+- **Estado:** Implementado y verificado
 - **Commit:** `5cd4ced`
 - **Confirmación:**
-  - [ ] Confirmado tras auditoría del commit
+  - [x] Confirmado tras auditoría del commit
 
 ---
 
@@ -132,10 +132,10 @@ Para confirmar desde otro chat de este proyecto:
 - **Criterios de aceptación:**
   - `hid_windows.cooldown_remaining(path)` expone el tiempo restante de cooldown sin alterar la lógica de cuarentena.
   - `NativeHidAdapter.read()` calcula `self._retry_at` respetando al menos el cooldown restante del transporte fallido (acotado a 30 s), evitando el segundo fallo espurio y la enumeración desperdiciada.
-- **Estado:** Implementado (pendiente de confirmación)
+- **Estado:** Implementado y verificado
 - **Commit:** `699c340`
 - **Confirmación:**
-  - [ ] Confirmado tras auditoría del commit
+  - [x] Confirmado tras auditoría del commit
 
 ---
 
@@ -145,10 +145,10 @@ Para confirmar desde otro chat de este proyecto:
 - **Problema:** `battery_low_percentage` está en `RETAINED_EVENTS`, pero faltó incluirlo en el `elif` de degradación histórica de `SessionBroker._delivery()`, entregándolo como alerta crítica activa con texto de 10 s cuando ya perdió confirmación.
 - **Criterios de aceptación:**
   - `SessionBroker._delivery()` trata `battery_low_percentage` igual que `battery_low`, `overload` y `ups_fault` cuando `condition_confirmed` es `False` (título `· registro anterior`, severidad `warning` y mensaje histórico).
-- **Estado:** Implementado (pendiente de confirmación)
+- **Estado:** Implementado y verificado
 - **Commit:** `bb8e1b9`
 - **Confirmación:**
-  - [ ] Confirmado tras auditoría del commit
+  - [x] Confirmado tras auditoría del commit
 
 ---
 
@@ -158,10 +158,10 @@ Para confirmar desde otro chat de este proyecto:
 - **Problema:** `_set_settings()` adquiere `_io_lock` con `blocking=False` (0 ms), fallando de inmediato con HTTP 503 si coincide con un commit SQLite (`synchronous=FULL`) o una lectura de `/api/status` o `/api/history`.
 - **Criterios de aceptación:**
   - `_set_settings()` utiliza una espera acotada (`timeout=0.25`) consistente con los demás límites HTTP, sin bloquear el bucle de telemetría/protección ni dejar colgado el servidor si el disco está bloqueado.
-- **Estado:** Implementado (pendiente de confirmación)
+- **Estado:** Implementado y verificado
 - **Commit:** `875cde4`
 - **Confirmación:**
-  - [ ] Confirmado tras auditoría del commit
+  - [x] Confirmado tras auditoría del commit
 
 ---
 
@@ -171,10 +171,10 @@ Para confirmar desde otro chat de este proyecto:
 - **Problema:** `_send_json()` usa `http.client.HTTPConnection(host, 443)` para URLs `https://`, provocando que Python envíe `Host: <dominio>:443` en lugar de `Host: <dominio>` (y omita `:80` en `https://host:80`).
 - **Criterios de aceptación:**
   - `_send_json()` utiliza `http.client.HTTPSConnection` cuando `parts.scheme == "https"` conservando el `SSLSocket` ya negociado bajo `_AttemptDeadline`, emitiendo `Host: <dominio>` en puerto 443 y `Host: <dominio>:<puerto>` en puertos no estándar.
-- **Estado:** Implementado (pendiente de confirmación)
+- **Estado:** Implementado y verificado
 - **Commit:** `a770e7e`
 - **Confirmación:**
-  - [ ] Confirmado tras auditoría del commit
+  - [x] Confirmado tras auditoría del commit
 
 ---
 
@@ -189,10 +189,10 @@ Para confirmar desde otro chat de este proyecto:
   - Perfiles validados con `restart_behavior="automatic_on_mains"` y `restart_behavior_verified=True` exponen `restart_behavior_observed=True` y `automatic_restart_accepted=True` sin depender de un archivo local de prueba manual.
   - `ups_poweroff` expone `can_configure_by_action` (`shutdown` y `hibernate`) sin I/O adicional, permitiendo habilitar «Apagar también el UPS» al seleccionar «Hibernar Windows» en un solo guardado (manteniendo todas las puertas administrativas y de validación del backend).
   - Cuando el hardware coincide con `NT2402PRO_CANDIDATE_PROFILE` y protocolo `T` pero difiere la huella de ruta HID, el motivo diagnóstico explica explícitamente la diferencia de puerto/conexión USB sin relajar `profile_matches_device`.
-- **Estado:** Implementado (pendiente de confirmación)
+- **Estado:** Implementado y verificado
 - **Commit:** `caf4fbd`
 - **Confirmación:**
-  - [ ] Confirmado tras auditoría del commit
+  - [x] Confirmado tras auditoría del commit
 
 ---
 
@@ -202,3 +202,11 @@ Ejecutada tras completar los 11 commits (`8dafd57`..`caf4fbd`):
 - `python -m unittest discover -s tests -v` → **1,150 pruebas OK** (base inicial: 1,131; +19 pruebas de regresión nuevas).
 - `node --check static/app.js` → **OK**.
 - `node --test tests/test_notifications_ui.js` → **189 pruebas OK, 0 fallos** (base inicial: 187; +2 pruebas de regresión nuevas).
+
+## Verificación de la versión 0.9.30
+
+Se revisaron las once mejoras y se repitieron las pruebas tras los seis commits de corrección. Las pruebas de energía usaron un UPS simulado y acciones de Windows simuladas.
+
+- `python -B -X utf8 -m unittest discover -s tests` — 1165 pruebas aprobadas.
+- `node --check static/app.js` — sintaxis válida.
+- `node --test tests/test_notifications_ui.js` — 190 pruebas aprobadas.
