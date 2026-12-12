@@ -25,7 +25,7 @@ from urllib.parse import parse_qs, urlsplit
 from . import __version__
 from .adapters import TelemetryError
 from .native_adapter import make_adapter
-from .core import (BATTERY_ESTIMATE_FIELDS, DEFAULT_POLICY, SAMPLE_FIELDS, IncidentCursorExpired, RecordCursorExpired, PolicyEngine,
+from .core import (BATTERY_ESTIMATE_FIELDS, DEFAULT_POLICY, SAMPLE_FIELDS, ActionSuperseded, IncidentCursorExpired, RecordCursorExpired, PolicyEngine,
                    TelemetryRingBuffer, battery_estimate_fields, battery_percentage, iso_utc, load_saved_policy, validate_policy)
 from .alerts import AlertManager, DEFAULT_NOTIFICATION_SETTINGS
 from .webhooks import WebhookManager
@@ -149,7 +149,7 @@ def write_records_csv(store, options, target):
 
 
 class Monitor:
-    _UPS_CONTROL_LOCK_TIMEOUT = 3.5
+    _UPS_CONTROL_LOCK_TIMEOUT = 0.1
     _UPS_CANCEL_LOCK_TIMEOUT = 2.0
 
     def __init__(self, store, adapter, *, dry_run=False, action_callback=None, alerts=None, health_clock=None,
@@ -934,10 +934,11 @@ class Monitor:
                 self._cancel_test_io.clear()
                 self._poll_wake.set()
 
-    def _act(self, action):
+    def _check_action_ready(self, power_generation):
         if self.physical_test_pending():
             raise RuntimeError("Hay una prueba física del UPS pendiente; las acciones automáticas están bloqueadas.")
-        power_generation = self.system_power_status()["generation"]
+        if self.system_power_status()["generation"] != power_generation:
+            raise RuntimeError("Windows cambió de estado antes de actuar; acción bloqueada.")
         if self._power_gate.is_set():
             raise RuntimeError("Windows está suspendido o esperando lecturas nuevas tras reanudar; acción bloqueada.")
         if self.stop_event.is_set():
@@ -949,14 +950,16 @@ class Monitor:
         if self.processor_thread is not None and not self.processor_thread.is_alive():
             raise RuntimeError("El procesador de telemetría no está activo; acción bloqueada.")
         if self._processing_sequence is not None and not self.telemetry.is_latest(self._processing_sequence):
-            raise RuntimeError("Hay telemetría más reciente pendiente; acción bloqueada.")
+            raise ActionSuperseded("Hay telemetría más reciente pendiente; acción bloqueada.")
+        if not self.power_actions_blocked and not self._fresh_sample(self.sample):
+            raise RuntimeError("Sin telemetría reciente; acción bloqueada.")
+
+    def _act(self, action):
+        power_generation = self.system_power_status()["generation"]
+        self._check_action_ready(power_generation)
         if self.power_actions_blocked:
             self._event("simulation", "Modo de desarrollo: acción simulada; Windows sigue encendido.")
         else:
-            if not self._fresh_sample(self.sample):
-                raise RuntimeError("Sin telemetría reciente; acción bloqueada.")
-            if self.stop_event.is_set():
-                raise RuntimeError("Monitor detenido; acción bloqueada.")
             attempted_ups = False
             windows_attempted, windows_failure = False, None
             windows_invoked = False
@@ -985,38 +988,44 @@ class Monitor:
                         windows_failure = exc
                         self._windows_request = "failed"
 
+            def check_before_usb_write():
+                self._check_action_ready(power_generation)
+                if self.power_actions_blocked or not self.allow_ups_poweroff or not self.engine.policy["ups_poweroff"]:
+                    raise UpsPowerBlocked("El corte del UPS ya no está autorizado.")
+
             ups_io_paused = False
             try:
                 if self.engine.policy["ups_poweroff"]:
                     capability = self.ups_power_status(action, refresh_windows=True)
                     if capability["available"]:
-                        if self._power_gate.is_set() or not self._read_generation_current(power_generation):
-                            raise RuntimeError("Windows cambió de estado antes de programar el UPS; acción bloqueada.")
                         if not self._cancel_test_io.is_set():
                             self._cancel_test_io.set()
                             ups_io_paused = True
                         if not self._read_lock.acquire(timeout=self._UPS_CONTROL_LOCK_TIMEOUT):
-                            if ups_io_paused:
-                                self._cancel_test_io.clear()
-                                self._poll_wake.set()
-                                ups_io_paused = False
                             self._ups_error = "El lector USB está ocupado; no se envió el corte del UPS. Se conserva la protección de Windows."
                             self._record_ups_block(capability, reason=self._ups_error, reason_code="reader_busy")
                         else:
                             try:
-                                if self._power_gate.is_set() or not self._read_generation_current(power_generation):
-                                    raise RuntimeError("Windows cambió de estado antes de programar el UPS; acción bloqueada.")
+                                self._check_action_ready(power_generation)
+                                capability = self.ups_power_status(action)
                                 try:
+                                    if not capability["available"]:
+                                        raise UpsPowerBlocked(capability["reason"])
                                     previous_operation = self.ups_power.status().get("operation_id")
                                     try:
                                         reserve = capability.get("reserve_remaining_seconds")
                                         arm_options = {"reserve_seconds": reserve, "on_submission": request_windows_after_submission,
+                                                       "before_submission": check_before_usb_write,
                                                        "delay_seconds": self.engine.policy["ups_poweroff_delay_seconds"]}
                                         if capability.get("reserve_mode") == "observed_sequence":
                                             arm_options["sequence_evidence"] = capability.get("sequence_admission", {}).get("evidence")
                                         submitted = self.ups_power.arm(action, device=self.adapter.device_identity, sample=self.sample, **arm_options)
                                     finally:
-                                        attempted_ups = self.ups_power.status().get("operation_id") not in (None, previous_operation)
+                                        operation = self.ups_power.status()
+                                        attempted_ups = (operation.get("operation_id") not in (None, previous_operation)
+                                                         and operation.get("confirmation") != "not_submitted")
+                                    if submitted.get("confirmation") == "not_submitted":
+                                        raise UpsPowerBlocked(submitted["reason"])
                                     if submitted.get("submission_complete") is True:
                                         self._record_event("ups_poweroff_submitted", "Orden de corte retardado enviada al UPS; el corte físico sigue sin confirmar.", {
                                             "operation_id": submitted.get("operation_id"), "delay_seconds": submitted.get("delay_seconds"),
@@ -1038,10 +1047,9 @@ class Monitor:
                     else:
                         self._record_ups_block(capability)
                 if not windows_attempted:
-                    if ups_io_paused and not attempted_ups:
-                        self._cancel_test_io.clear()
-                        self._poll_wake.set()
-                        ups_io_paused = False
+                    # Only recheck before the first request. A possibly effective
+                    # USB write already triggered the immediate Windows callback.
+                    self._check_action_ready(power_generation)
                     request_windows_after_submission()
                 if attempted_ups and self._windows_request == "requested":
                     try:
@@ -1245,7 +1253,7 @@ class Monitor:
                 log_failure("Error en la supervisión del lector", exc)
             self.stop_event.wait(1)
 
-    def _read_hardware(self):
+    def _read_hardware(self, *, publish=False):
         """Only the dedicated polling worker (or synchronous test tick) owns USB."""
         with self._power_lock:
             generation = self._power_generation
@@ -1256,35 +1264,50 @@ class Monitor:
                 raise _ReadDeferred()
             raise RuntimeError("Ya hay una lectura de hardware en curso")
         try:
-            self.health.begin_read()
-            self._next_poll_at = None
-            try:
-                sample = self.adapter.read()
-            except Exception as exc:
-                if not self._read_generation_current(generation):
-                    self.health.abandon_read()
-                    raise _PowerTransition() from None
-                known = isinstance(exc, (TelemetryError, OSError, ValueError))
-                kind = "telemetry" if known else "backend"
-                if self.system_power_status()["state"] == "resuming":
-                    self.health.abandon_read()
-                else:
-                    self.health.finish_read(False, error_kind=kind)
-                if not known:
-                    raise
-                return None, str(exc), kind
-            if not self._read_generation_current(generation):
-                self.health.abandon_read()
-                raise _PowerTransition()
-            fresh = self._fresh_sample(sample)
-            if not fresh and self.system_power_status()["state"] == "resuming":
-                self.health.abandon_read()
-            else:
-                self.health.finish_read(fresh, timestamp=sample.get("timestamp") if isinstance(sample, dict) else None,
-                                        error_kind=None if fresh else "stale")
-            return sample, None, None
+            if self._cancel_test_io.is_set() or self.stop_event.is_set():
+                raise _ReadDeferred()
+            sample, error, kind = self._read_sample(generation, publish)
+            if publish:
+                # A waiting control must see this result before it can acquire USB.
+                with self._power_lock:
+                    if self.stop_event.is_set() or not self._read_generation_current(generation):
+                        raise _PowerTransition()
+                    self.telemetry.publish(sample, error=error, error_kind=kind,
+                                           captured_at=self.health.clock(), power_generation=generation)
+            return sample, error, kind
         finally:
             self._read_lock.release()
+
+    def _read_sample(self, generation, publish):
+        self.health.begin_read()
+        self._next_poll_at = None
+        try:
+            sample = self.adapter.read()
+        except Exception as exc:
+            if not self._read_generation_current(generation):
+                self.health.abandon_read()
+                raise _PowerTransition() from None
+            known = isinstance(exc, (TelemetryError, OSError, ValueError))
+            kind = "telemetry" if known else "backend"
+            if self.system_power_status()["state"] == "resuming":
+                self.health.abandon_read()
+            else:
+                self.health.finish_read(False, error_kind=kind)
+            if not known:
+                if not publish:
+                    raise
+                return None, "Error interno al leer telemetría. Protección suspendida.", kind
+            return None, str(exc), kind
+        if not self._read_generation_current(generation):
+            self.health.abandon_read()
+            raise _PowerTransition()
+        fresh = self._fresh_sample(sample)
+        if not fresh and self.system_power_status()["state"] == "resuming":
+            self.health.abandon_read()
+        else:
+            self.health.finish_read(fresh, timestamp=sample.get("timestamp") if isinstance(sample, dict) else None,
+                                    error_kind=None if fresh else "stale")
+        return sample, None, None
 
     def tick(self):
         """Synchronous compatibility hook; runtime uses separate polling/consumer."""
@@ -1426,14 +1449,7 @@ class Monitor:
                 continue
             generation = self.system_power_status()["generation"]
             try:
-                sample, error, kind = self._read_hardware()
-                if self.stop_event.is_set():
-                    return
-                with self._power_lock:
-                    if not self._read_generation_current(generation):
-                        continue
-                    self.telemetry.publish(sample, error=error, error_kind=kind,
-                                           captured_at=self.health.clock(), power_generation=generation)
+                _, error, _ = self._read_hardware(publish=True)
                 self._poll_failures = self._poll_failures + 1 if error is not None else 0
             except (_PowerTransition, _ReadDeferred):
                 continue

@@ -339,7 +339,7 @@ class UpsPowerIntegrationTests(unittest.TestCase):
 
     def test_busy_usb_reader_blocks_ups_poweroff_without_blocking_windows_action(self):
         self.monitor.set_policy({"enabled": True, "ups_poweroff": True})
-        self.monitor._UPS_CONTROL_LOCK_TIMEOUT = 0.02
+        self.assertLessEqual(self.monitor._UPS_CONTROL_LOCK_TIMEOUT, 0.1)
         self.monitor._read_lock.acquire()
         try:
             self.monitor._act("hibernate")
@@ -352,6 +352,26 @@ class UpsPowerIntegrationTests(unittest.TestCase):
         self.assertTrue(blocked)
         self.assertEqual(blocked[0]["data"]["reason_code"], "reader_busy")
         self.assertEqual(self.monitor.ups_power_status()["last_block"]["reason_code"], "reader_busy")
+
+    def test_action_gates_rechecked_after_usb_wait_and_before_windows_fallback(self):
+        self.monitor.set_policy({"enabled": True, "ups_poweroff": True})
+        for gate in (self.monitor.stop_event, self.monitor._health_fault):
+            for acquired in (True, False):
+                with self.subTest(gate=gate, acquired=acquired):
+                    def acquire(**kwargs):
+                        gate.set()
+                        return acquired
+
+                    try:
+                        with patch.object(self.monitor, "_read_lock", acquire=acquire) as lock:
+                            with self.assertRaisesRegex(RuntimeError, "detenido|sano"):
+                                self.monitor._act("hibernate")
+                            self.assertEqual(lock.release.call_count, int(acquired))
+                    finally:
+                        gate.clear()
+                    self.assertFalse(self.monitor._cancel_test_io.is_set())
+                    self.transport.submit_shutdown.assert_not_called()
+                    self.action.assert_not_called()
 
     def test_direct_emergency_cancel_pauses_polling_and_holds_read_lock_across_read_and_cancel(self):
         self.monitor.set_policy({"enabled": True, "ups_poweroff": True})

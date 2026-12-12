@@ -791,11 +791,14 @@ class UpsPowerCoordinator:
                     self._journal_error = "No se pudo guardar la interrupción del control del UPS; requiere revisión."
             return self.status()
 
-    def arm(self, action, *, device, sample, reserve_seconds=None, sequence_evidence=None, on_submission=None, delay_seconds=None):
+    def arm(self, action, *, device, sample, reserve_seconds=None, sequence_evidence=None,
+            before_submission=None, on_submission=None, delay_seconds=None):
         with self._lock:
             interruption_count = self._interruption_count
             if on_submission is not None and not callable(on_submission):
                 raise ValueError("La solicitud posterior al envío debe ser una función interna.")
+            if before_submission is not None and not callable(before_submission):
+                raise ValueError("La comprobación previa al envío debe ser una función interna.")
             if self._journal is None:
                 raise UpsPowerBlocked("No hay un registro durable configurado para controlar el UPS.")
             if self._journal_error or self._orphaned or self._operation and self._operation["state"] in _PENDING:
@@ -845,6 +848,14 @@ class UpsPowerCoordinator:
                 if self._interrupted.is_set() or interruption_count != self._interruption_count:
                     raise UpsPowerBlocked("El sistema cambió de estado antes de enviar la orden del UPS.")
                 transport = self._transport(device, profile)
+                # The durable journal write can outlast the monitor's permission
+                # to act. This is the last check before the first USB attempt.
+                if before_submission is not None:
+                    try:
+                        before_submission()
+                    except Exception as exc:
+                        self._save(state="cancelled", confirmation="not_submitted", reason=str(exc)[:300])
+                        return self.status()
                 try:
                     result = transport.submit_shutdown(delay)
                     if isinstance(result, dict) and result.get("state") == "submitted":

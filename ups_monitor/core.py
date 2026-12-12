@@ -1176,6 +1176,10 @@ class TelemetryRingBuffer:
                     "last_overflow": copy.deepcopy(self._last_overflow or self._overflow)}
 
 
+class ActionSuperseded(RuntimeError):
+    """A newer reading arrived before any power request was issued."""
+
+
 class PolicyEngine:
     """Advance via evaluate(sample); call it regularly, including on data loss.
 
@@ -1199,12 +1203,12 @@ class PolicyEngine:
         self._fired_state = self._fired_reason = None
         self._state, self._reason = "disabled", None
 
-    def _transition(self, state, reason=None):
+    def _transition(self, state, reason=None, *, notify=True):
         changed = state != self._state or reason != self._reason
         self._state, self._reason = state, reason
         if state != "countdown":
             self._countdown_id = None
-        if changed and self._event_callback:
+        if changed and notify and self._event_callback:
             data = {"state": state}
             if state == "countdown":
                 current = self.status()
@@ -1293,6 +1297,9 @@ class PolicyEngine:
         hardware_critical = sample.get("low_battery") is True
         percentage_low = threshold > 0 and percent is not None and percent <= threshold
         starting_countdown = self._deadline is None
+        # A superseded decision keeps its due time, but already retired the
+        # countdown and announced the start of this action.
+        continuing_action = not starting_countdown and self._countdown_id is None
         if starting_countdown:
             self._countdown_id = secrets.token_hex(16)
             self._deadline = now + self.policy["countdown_seconds"]
@@ -1310,7 +1317,8 @@ class PolicyEngine:
                 self._emergency_source, self._emergency_percent = source, percent
                 origin = "estimado" if source == "estimated_percentage" else "reportado"
                 reason = f"Batería baja: {percent:g} % {origin} (umbral {threshold} %). Protección prioritaria en un máximo de 10 segundos."
-            self._transition("countdown", reason)
+            if not continuing_action:
+                self._transition("countdown", reason)
         elif starting_countdown:
             self._transition("countdown", "Corte de energía detectado")
         if self._deadline is not None and now >= self._deadline:
@@ -1319,9 +1327,15 @@ class PolicyEngine:
             if self._action_callback is None:
                 self._transition("action_failed", "No hay ejecutor de apagado configurado")
             else:
-                self._transition("action_started", "Ejecutando " + self.policy["action"])
+                self._transition("action_started", "Ejecutando " + self.policy["action"], notify=not continuing_action)
                 try:
                     self._action_callback(self.policy["action"])
+                except ActionSuperseded as exc:
+                    # Reconsider the expired deadline on the queued reading.
+                    # An actual or uncertain submission must never take this path.
+                    self._fired = False
+                    self._deadline = now
+                    self._transition("action_failed", str(exc), notify=False)
                 except Exception as exc:
                     self._transition("action_failed", str(exc))
             if self._fired:

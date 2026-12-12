@@ -2,9 +2,10 @@
 import copy
 from pathlib import Path
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from ups_monitor.alerts import AlertManager
 from ups_monitor.core import DEFAULT_POLICY, Store, iso_utc
@@ -66,6 +67,97 @@ class ObservedSequenceIntegrationTests(unittest.TestCase):
         self.assertIsNone(operation["reserve_seconds"])
         self.assertEqual(operation["sequence_evidence"]["countdown_seconds"], 10)
         self.assertTrue(operation["submission_complete"])
+
+    def _queue_expired_countdown(self):
+        for _ in range(5):
+            self.advance()
+        self.tick += 2
+        self.monitor.telemetry.publish(self.sample(True), captured_at=self.tick)
+
+    def _finish_read_while_arming(self, reading):
+        monitor = self.monitor
+        entered = threading.Event()
+        monitor._UPS_CONTROL_LOCK_TIMEOUT = 2
+
+        def read():
+            entered.set()
+            if not monitor._cancel_test_io.wait(2):
+                raise TimeoutError("Missing control pause")
+            return reading
+
+        monitor.adapter.read = read
+        worker = threading.Thread(target=monitor._read_hardware, kwargs={"publish": True})
+        worker.start()
+        try:
+            self.assertTrue(entered.wait(1))
+            monitor._consume_once()
+        finally:
+            worker.join(3)
+        self.assertFalse(worker.is_alive())
+        self.assertFalse(monitor._read_lock.locked())
+        self.assertFalse(monitor._cancel_test_io.is_set())
+        self.assertTrue(monitor._poll_wake.is_set())
+        self.assertEqual(monitor.telemetry.status()["pending"], 1)
+        self.usb.submit_shutdown.assert_not_called()
+        self.action.assert_not_called()
+
+    def test_recovery_during_usb_wait_supersedes_expired_battery_action(self):
+        self._queue_expired_countdown()
+        self._finish_read_while_arming(self.sample(False))
+        self.monitor._consume_once()
+        self.assertEqual(self.monitor.engine.status()["state"], "online")
+        self.usb.submit_shutdown.assert_not_called()
+        self.action.assert_not_called()
+
+    def test_new_critical_reading_during_usb_wait_keeps_immediate_windows_protection(self):
+        self._queue_expired_countdown()
+        self._finish_read_while_arming(self.sample(True, low_battery=True))
+        self.tick += 1
+        self.monitor._consume_once()
+        self.advance()
+        self.action.assert_called_once_with("hibernate")
+        self.usb.submit_shutdown.assert_not_called()
+        events = [event["kind"] for event in self.store.events()]
+        self.assertEqual(events.count("policy_countdown"), 1)
+        self.assertEqual(events.count("policy_action_started"), 1)
+        self.assertNotIn("policy_action_failed", events)
+
+    def test_new_valid_battery_reading_continues_due_action_once(self):
+        self._queue_expired_countdown()
+        self._finish_read_while_arming(self.sample(True))
+        self.tick += 1
+        self.monitor._consume_once()
+        self.advance()
+        self.usb.submit_shutdown.assert_called_once_with(180)
+        self.action.assert_called_once_with("hibernate")
+
+    def test_stop_during_durable_preparation_prevents_both_requests(self):
+        self._queue_expired_countdown()
+        journal = self.coordinator._journal
+        write = journal.write
+
+        def stop_after_write(operation):
+            write(operation)
+            self.monitor.stop_event.set()
+
+        with patch.object(journal, "write", side_effect=stop_after_write):
+            self.monitor._consume_once()
+        self.usb.submit_shutdown.assert_not_called()
+        self.action.assert_not_called()
+        self.assertEqual(journal.load()["confirmation"], "not_submitted")
+        self.assertFalse(self.monitor._read_lock.locked())
+
+    def test_stop_after_usb_submission_does_not_skip_windows_rescue(self):
+        self._queue_expired_countdown()
+
+        def submit(delay):
+            self.monitor.stop_event.set()
+            return {"state": "submitted"}
+
+        self.usb.submit_shutdown.side_effect = submit
+        self.monitor._consume_once()
+        self.usb.submit_shutdown.assert_called_once()
+        self.action.assert_called_once_with("hibernate")
 
     def test_cancelling_the_ten_second_countdown_never_sends_a_hardware_command(self):
         self.advance()
