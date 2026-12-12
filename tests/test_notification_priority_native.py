@@ -98,6 +98,26 @@ class NativePriorityTests(unittest.TestCase):
             self.backend.deliver("Baja", "Baja", "critical", True, True, "notice:1")
             self.assertEqual(sound.PlaySound.call_count, 2, "stale confirmation cannot repeat its sound")
 
+    def test_open_battery_percentage_popup_expires_locally_and_can_be_confirmed_again(self):
+        notifier = self.configure_popup()
+        notice = {**self.notice("Batería baja", 2), "kind": "battery_low_percentage",
+                  "message": "Protección en 10 segundos."}
+        with patch.object(wn.time, "monotonic", return_value=100) as clock:
+            notifier.sync_persistent({"notice:1": notice})
+            self.backend.sync_persistent()
+            popup = self.backend.popup_hwnd
+            self.assertEqual(fixtures.latest_control_text(self.user, self.backend.popup_badge), "CRÍTICO")
+            clock.return_value = 103
+            self.backend._window_proc(popup, wn.WM_TIMER, 3, 0)
+            self.assertEqual(fixtures.latest_control_text(self.user, self.backend.popup_badge), "AVISO")
+            self.assertIn("registro anterior", fixtures.latest_control_text(self.user, self.backend.popup_title))
+            self.assertNotIn("10 segundos", fixtures.latest_control_text(self.user, self.backend.popup_body))
+            notifier.sync_persistent({"notice:1": notice})
+            self.backend.sync_persistent()
+            self.assertEqual(self.backend.popup_hwnd, popup)
+            self.assertEqual(fixtures.latest_control_text(self.user, self.backend.popup_badge), "CRÍTICO")
+            self.assertEqual(fixtures.latest_control_text(self.user, self.backend.popup_body), notice["message"])
+
     def test_priority_is_selected_before_fifo_and_deferred_ticket_is_not_a_receipt(self):
         notifier = self.configure_popup()
         notifier._set_ready(True)

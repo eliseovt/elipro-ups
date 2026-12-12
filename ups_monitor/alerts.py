@@ -13,7 +13,8 @@ import time
 from datetime import datetime, timezone
 
 from .core import battery_percentage, iso_utc, utc_now
-from .notification_priority import age_notice_metadata, normalize_notice_metadata, notification_priority
+from .notification_priority import (age_notice_metadata, historical_battery_percentage, normalize_notice_metadata,
+                                    notification_priority)
 
 
 DEFAULT_NOTIFICATION_SETTINGS = {
@@ -397,6 +398,10 @@ class AlertManager:
                   "priority": priority, "severity": _EVENTS.get(kind, (None, "info"))[1],
                   "sound": self._settings["sound_enabled"], "repeat_seconds": self._settings["repeat_seconds"],
                   "confirmed": confirmed, "confirmed_for_ms": confirmed_for_ms}
+        if kind == "battery_low_percentage" and _requires_attention(notice):
+            result["kind"] = kind
+            if not confirmed:
+                result.update(historical_battery_percentage(notice["title"]))
         if countdown is not None and _requires_attention(notice):
             result["countdown"] = countdown
             if not current_countdown:

@@ -12,7 +12,8 @@ import secrets
 import threading
 import time
 
-from .notification_priority import age_notice_metadata, normalize_notice_metadata, notification_priority
+from .notification_priority import (age_notice_metadata, historical_battery_percentage, normalize_notice_metadata,
+                                    notification_priority)
 
 
 DELIVERY_FIELDS = {"last_error": 200, "last_sound_error": 200, "popup_error": 200,
@@ -184,6 +185,12 @@ class SessionBroker:
             if enabled is False:
                 self._retained.clear()
 
+    def _confirmed_condition(self, kind, now):
+        if kind not in self._conditions or self._conditions_at is None or now - self._conditions_at > 3:
+            return None
+        condition = age_notice_metadata(self._conditions[kind], now - self._conditions_at)
+        return condition if condition.get("confirmed", True) is True else None
+
     def _delivery(self, item):
         result = {key: value for key, value in item.items()
                   if key not in ("created", "delivered_any")}
@@ -197,12 +204,12 @@ class SessionBroker:
         # independently confirms that it remains active. Never infer state
         # from a title, a notification preference, or an old queued countdown.
         result["persistent"] = bool(item.get("persistent") and item.get("key") in self._persistent)
-        conditions_fresh = self._conditions_at is not None and self._clock() - self._conditions_at <= 3
+        now = self._clock()
+        conditions_fresh = self._conditions_at is not None and now - self._conditions_at <= 3
         power_state = self._power_state if conditions_fresh else "unknown"
         connection_state = self._connection_state if conditions_fresh else "unknown"
-        condition = (age_notice_metadata(self._conditions[kind], self._clock() - self._conditions_at)
-                     if kind in self._conditions and conditions_fresh else None)
-        condition_confirmed = condition is not None and condition.get("confirmed", True) is True
+        condition = self._confirmed_condition(kind, now)
+        condition_confirmed = condition is not None
         if condition_confirmed:
             result.update(condition)
             if kind == "policy_countdown":
@@ -215,7 +222,9 @@ class SessionBroker:
         elif kind == "policy_countdown":
             result.update(title="Protección: aviso anterior", severity="info",
                           message="Se registró una cuenta regresiva anterior. Actualmente no hay una cuenta confirmada activa. Abre Elipro para revisar el resultado.")
-        elif kind in ("battery_low", "battery_low_percentage", "overload", "ups_fault"):
+        elif kind == "battery_low_percentage":
+            result.update(historical_battery_percentage(item["title"]))
+        elif kind in ("battery_low", "overload", "ups_fault"):
             result.update(title=item["title"] + " · registro anterior", severity="warning",
                           message="Se registró este aviso mientras no se confirmó su entrega. La condición ya no está confirmada activa. Revisa el historial y el estado actual en Elipro.")
         elif kind in ("connection_lost", "connection_restored", "monitor_error"):
@@ -233,8 +242,19 @@ class SessionBroker:
         return result
 
     def _persistent_snapshot(self):
-        elapsed = self._clock() - self._persistent_at if self._persistent_at is not None else 0
-        values = [(key, age_notice_metadata(value, elapsed)) for key, value in self._persistent.items()]
+        now = self._clock()
+        elapsed = now - self._persistent_at if self._persistent_at is not None else 0
+        # Older persistent payloads only identify their kind on the retained ticket.
+        battery_keys = {item["key"] for item in self._retained if item["kind"] == "battery_low_percentage"}
+        battery = self._confirmed_condition("battery_low_percentage", now)
+        values = []
+        for key, value in self._persistent.items():
+            notice = age_notice_metadata(value, elapsed)
+            if key in battery_keys or notice.get("kind") == "battery_low_percentage":
+                notice["kind"] = "battery_low_percentage"
+                if battery is None:
+                    notice.update(historical_battery_percentage(notice["title"]))
+            values.append((key, notice))
         return dict(sorted(values, key=lambda item: -item[1].get("priority", 0)))
 
     def sync_persistent(self, messages):

@@ -22,9 +22,20 @@ def _number(value, minimum, maximum):
     return type(value) in (int, float) and math.isfinite(value) and minimum <= value <= maximum
 
 
+def historical_battery_percentage(title):
+    """Keep the unread incident, retiring its live deadline at every delivery hop."""
+    suffix = " · registro anterior"
+    return {"kind": "battery_low_percentage", "title": title.removesuffix(suffix)[:160 - len(suffix)] + suffix,
+            "message": "Se registró una estimación de batería baja. La condición ya no está confirmada activa. "
+                       "Revisa el historial y el estado actual en Elipro.",
+            "severity": "warning", "priority": 1, "sound": False, "confirmed": False, "confirmed_for_ms": 0}
+
+
 def normalize_notice_metadata(value):
     """Copy supported optional fields; legacy title/message maps stay legacy."""
     result = {"title": str(value["title"])[:160], "message": str(value["message"])[:2000]}
+    if value.get("kind") == "battery_low_percentage":
+        result["kind"] = "battery_low_percentage"
     if type(value.get("priority")) is int and 0 <= value["priority"] <= 3:
         result["priority"] = value["priority"]
     if value.get("severity") in ("info", "warning", "critical"):
@@ -56,6 +67,8 @@ def age_notice_metadata(value, elapsed_seconds):
         result["confirmed_for_ms"] = max(0, result["confirmed_for_ms"] - elapsed * 1000)
         if not result["confirmed_for_ms"]:
             result["confirmed"] = False
+    if result.get("kind") == "battery_low_percentage" and result.get("confirmed") is False:
+        result.update(historical_battery_percentage(result["title"]))
     countdown = result.get("countdown")
     if countdown is not None:
         countdown["remaining_seconds"] = max(0, countdown["remaining_seconds"] - elapsed)

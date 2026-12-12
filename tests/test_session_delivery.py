@@ -11,6 +11,7 @@ from urllib.error import HTTPError, URLError
 import unittest
 from unittest.mock import MagicMock, Mock, patch
 
+from ups_monitor.alerts import AlertManager
 from ups_monitor.core import Store
 from ups_monitor import session_agent
 from ups_monitor.server import Handler, Monitor
@@ -148,6 +149,39 @@ class BrokerTests(unittest.TestCase):
         self.assertEqual(delivered["severity"], "warning")
         self.assertIn("ya no está confirmada activa", delivered["message"])
         self.assertNotIn("10 segundos", delivered["message"])
+        persistent = unlocked["persistent"]["notice:1"]
+        for field in ("title", "message", "priority", "severity", "sound", "confirmed"):
+            self.assertEqual(persistent[field], delivered[field])
+
+    def test_battery_percentage_loses_and_recovers_confirmation_without_losing_unread_notice(self):
+        store = Store(":memory:")
+        self.addCleanup(store.close)
+        alerts = AlertManager(store, self.broker, clock=self.clock)
+        alerts.start()
+        self.addCleanup(alerts.stop)
+        message = "Carga estimada de 15 %. Protección en 10 segundos."
+        alerts.on_event("battery_low_percentage", message)
+        notice_id = alerts.status()["pending"][0]["id"]
+        key = f"notice:{notice_id}"
+        self.assertEqual(self.poll()["persistent"][key]["severity"], "critical")
+
+        self.clock.return_value += 3
+        expired = self.poll()["persistent"][key]
+        self.assertEqual((expired["severity"], expired["priority"]), ("warning", 1))
+        self.assertFalse(expired["sound"])
+        self.assertNotIn("10 segundos", expired["message"])
+        self.assertEqual(alerts.status()["pending"][0]["message"], expired["message"])
+        self.assertEqual(store.pending_notifications()[0]["message"], message)
+
+        alerts.on_event("battery_low_percentage", message)
+        renewed = self.poll()["persistent"][key]
+        self.assertTrue(renewed["confirmed"])
+        self.assertEqual((renewed["severity"], renewed["priority"]), ("critical", 2))
+        self.assertNotIn("registro anterior", renewed["title"])
+        alerts.update({}, "disconnected", None)
+        self.assertEqual(self.poll()["persistent"][key]["title"].count("registro anterior"), 1)
+        alerts.acknowledge([notice_id])
+        self.assertNotIn(key, self.poll()["persistent"])
 
     def test_ready_agent_preserves_sound_popup_errors_and_delivery_timestamps(self):
         details = {"ready": True, "last_error": "Falló la ventana", "last_sound_error": "Sin sonido",
